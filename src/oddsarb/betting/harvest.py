@@ -873,7 +873,7 @@ class HarvestSession:
                                        auto_submit=True)
                     self._set(status="正在自动打开电竞入口…")
                     self._auto_navigate_for_token(page, hit,
-                                                  max_wait=min(max(20, timeout), 60))
+                                                  max_wait=min(max(30, timeout), 90))
                 ok = bool(hit.get("token"))
                 if ok:
                     self._set(token=hit["token"], host=hit.get("host", ""),
