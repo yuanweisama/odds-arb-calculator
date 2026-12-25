@@ -916,7 +916,8 @@ def test_place_writes_order_record_to_jsonl(live_sandbox, tmp_path):
 
     with BettingPool(AccountPool([acc]), recorder=rec) as bp:
         r = bp.place(BetRequest(acc.name, market_id=4242, odds=1.95, amount=88,
-                                true_prob=0.55, hedge_odds=2.05))
+                                true_prob=0.55, hedge_odds=2.05,
+                                origin="auto_sim"))
     assert r.ok
 
     rows = rec.orders()
@@ -933,6 +934,7 @@ def test_place_writes_order_record_to_jsonl(live_sandbox, tmp_path):
     assert d["ev_pct"] != 0
     assert d["hedge_stake"] > 0
     assert d["bet_id"], "成功下单必须记下单号"
+    assert d["origin"] == "auto_sim"
     # 请求体也要留证（能还原"下的是哪个盘口"）
     assert row["request_body"]["market_id"] == 4242
     assert row["proxy"], "必须记出口"
@@ -1254,6 +1256,7 @@ def test_bet_once_writes_record_and_api_reads_it(tmp_path, monkeypatch):
         assert row["market_id"] == 555
         assert row["stake"] == 50
         assert row["ok"] is True
+        assert row["origin"] == "manual"
         assert j["summary"]["orders"] == 1
 
 

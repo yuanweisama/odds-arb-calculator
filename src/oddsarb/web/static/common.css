@@ -122,6 +122,8 @@ tbody tr:last-child td{border-bottom:0}
   font-size:11px;font-weight:700;line-height:1.5;white-space:nowrap}
 .badge.ok{background:#dff5e8;color:var(--ok);border:1px solid #b7e6cb}
 .badge.bad{background:#fde3e3;color:var(--err);border:1px solid #f5bcbc}
+.badge.manual{background:#eaf1fe;color:var(--accent);border:1px solid #c9dcff}
+.badge.auto{background:#f0ecfd;color:#7c5cff;border:1px solid #ddd2ff}
 td.num{font-family:var(--mono);font-size:12px}
 .pos{color:var(--ok);font-weight:600}
 .neg{color:var(--err)}
@@ -280,3 +282,19 @@ td.empty{text-align:center !important;width:auto !important;white-space:normal}
   main{padding:10px 11px 20px}
   .topbar .right{flex-wrap:wrap;justify-content:flex-end}
 }
+
+/* ================= 远程浏览器（抓 token 失败后嵌入 noVNC） ================= */
+.rv-modal{padding:10px}
+.rv-modal .rv-box{background:#0f172a;border-radius:10px;width:min(1500px,96vw);
+  height:min(900px,92vh);display:flex;flex-direction:column;overflow:hidden;
+  box-shadow:0 18px 60px #0f172a66}
+.rv-hd{display:flex;align-items:center;justify-content:space-between;gap:12px;
+  padding:9px 12px;background:#16233a;color:#e8eef7;border-bottom:1px solid #263a57}
+.rv-title{display:flex;align-items:center;gap:10px;min-width:0;font-size:12.5px}
+.rv-title .dim{color:#9fb1c9;font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.rv-actions{display:flex;gap:6px;flex:none}
+.rv-box iframe{flex:1;width:100%;border:0;background:#111827;min-height:0}
+.rv-fab{position:fixed;right:18px;bottom:18px;z-index:70;background:#2f6feb;color:#fff;
+  border:0;border-radius:999px;padding:10px 16px;font-size:12.5px;cursor:pointer;
+  box-shadow:0 6px 20px #2f6feb66}
+.rv-fab:hover{background:#255fcc}

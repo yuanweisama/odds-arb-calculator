@@ -181,6 +181,8 @@ class BetRequest:
     real_shape: bool = False
     # 真实账号原本的出口（本地模拟实际直连 127.0.0.1，但记录保留真实出口信息）
     source_proxy: str = ""
+    # 下单来源：manual（面板手动）/ auto_sim（程序自动模拟）/ auto_live（程序自动真实）
+    origin: str = ""
 
 
 @dataclass
@@ -387,7 +389,8 @@ class BettingPool:
                      url=acc.api_url.rstrip("/") + "/api/game-client/v8/single-bet/",
                      sandbox=acc.sandbox, book=acc.book,
                      match=req.match, market_label=req.market_label,
-                     outcome_name=req.outcome_name, event_id=req.event_id)
+                     outcome_name=req.outcome_name, event_id=req.event_id,
+                     origin=req.origin)
         return result
 
     def record_rejected(self, req: BetRequest, msg: str, *,
@@ -407,7 +410,8 @@ class BettingPool:
                 url=acc.api_url.rstrip("/") + "/api/game-client/v8/single-bet/",
                 sandbox=acc.sandbox, book=acc.book,
                 match=req.match, market_label=req.market_label,
-                outcome_name=req.outcome_name, event_id=req.event_id)
+                outcome_name=req.outcome_name, event_id=req.event_id,
+                origin=req.origin)
         except Exception:
             pass
         return result
@@ -464,7 +468,8 @@ class BettingPool:
     def _record(self, result: BetResult, *, request_body: dict, url: str,
                 sandbox: bool = True, book: str = "",
                 match: str = "", market_label: str = "",
-                outcome_name: str = "", event_id: str = "") -> None:
+                outcome_name: str = "", event_id: str = "",
+                origin: str = "") -> None:
         """把这次下单写进 JSONL。录制失败绝不能影响下单本身。"""
         if self.recorder is None:
             return
@@ -479,6 +484,7 @@ class BettingPool:
             rec.detail["market_label"] = str(market_label or "")
             rec.detail["outcome_name"] = str(outcome_name or "")
             rec.detail["event_id"] = str(event_id or "")
+            rec.detail["origin"] = str(origin or "")
             body = request_body or {}
             tickets = body.get("tickets")
             t0 = (tickets[0] if isinstance(tickets, list) and tickets

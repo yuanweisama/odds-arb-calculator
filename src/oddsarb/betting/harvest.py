@@ -266,6 +266,7 @@ class HarvestSession:
         self._ctx: Any = None
         self._account_name = ""
         self._session_saved = False
+        self._remote: Any = None
 
     # -------------------------------------------------- 状态
 
@@ -285,7 +286,36 @@ class HarvestSession:
                 "has_public_token": bool(self._public_token),
                 "error": self._error,
                 "elapsed": round(time.time() - self._started_at, 1) if self._started_at else 0,
+                "remote_view": self._remote_snapshot(),
             }
+
+    def _remote_snapshot(self) -> dict[str, Any]:
+        r = self._remote
+        if r is None:
+            return {"ready": False, "url": "", "error": ""}
+        try:
+            return r.snapshot()
+        except Exception:
+            return {"ready": False, "url": "", "error": ""}
+
+    def remote_view_ws_port(self, token: str) -> int:
+        """校验 noVNC 的 WebSocket 路径 token，返回本机 websockify 端口。"""
+        r = self._remote
+        if r is None:
+            return 0
+        try:
+            return int(r.ws_port_for(token) or 0)
+        except Exception:
+            return 0
+
+    def stop_remote_view(self) -> None:
+        r = self._remote
+        self._remote = None
+        if r is not None:
+            try:
+                r.stop()
+            except Exception:
+                log.exception("关闭远程浏览器失败")
 
     def _set(self, **kw) -> None:
         with self._lock:
@@ -918,6 +948,7 @@ class HarvestSession:
                          else str(PROFILE_DIR / "profile"))
         Path(user_data_dir).mkdir(parents=True, exist_ok=True)
         self._set(mode="playwright", status="正在打开浏览器…")
+        remote: Any = None
         try:
             with sync_playwright() as p:
                 kwargs: dict[str, Any] = {
@@ -926,6 +957,22 @@ class HarvestSession:
                     "args": ["--no-sandbox"],
                     "viewport": {"width": 1440, "height": 900},
                 }
+                # 服务器没有本地 DISPLAY：按需起 Xvfb + x11vnc + websockify，
+                # 把可见浏览器画面通过面板里的 noVNC 嵌进网页。
+                if not os.environ.get("DISPLAY"):
+                    from .remote_view import RemoteDisplay
+                    remote = RemoteDisplay()
+                    if not remote.start():
+                        self._set(
+                            status="远程浏览器启动失败",
+                            error=remote.error or "缺少 Xvfb/x11vnc/websockify/noVNC",
+                        )
+                        return False
+                    self._remote = remote
+                    env = os.environ.copy()
+                    env["DISPLAY"] = remote.display
+                    kwargs["env"] = env
+                    self._set(mode="remote", status="正在打开远程浏览器…")
                 if proxy:
                     pxy = _playwright_proxy(proxy)
                     if pxy:
@@ -1075,7 +1122,13 @@ class HarvestSession:
             return True
         finally:
             # profile 是固定目录，不删 —— 删了下次又得重新登录
-            pass
+            if remote is not None:
+                try:
+                    remote.stop()
+                except Exception:
+                    pass
+                if getattr(self, "_remote", None) is remote:
+                    self._remote = None
 
     def _autofill(self, page: Any, username: str, password: str,
                   auto_submit: bool) -> bool:
@@ -1161,6 +1214,7 @@ class HarvestSession:
                 proc.terminate()
             except Exception:
                 pass
+        self.stop_remote_view()
         self._set(running=False, status="已复位", started_at=0.0)
         return {"ok": True}
 
@@ -1180,6 +1234,7 @@ class HarvestSession:
                 proc.terminate()
             except Exception:
                 pass
+        self.stop_remote_view()
         return {"ok": True}
 
     def take_token(self) -> tuple[str, str, str]:

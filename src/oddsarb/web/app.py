@@ -34,7 +34,7 @@ from typing import Any
 
 import httpx
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel
 
 from .. import __version__, calc
@@ -669,6 +669,7 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
                             # 真实账号的日志仍保留其原出口信息。
                             real_shape=True,
                             source_proxy=acc.proxy if not acc.sandbox else "",
+                            origin="auto_sim",
                         )
                         # 和真实自动下注保持一致：先查余额，已知不足时不发模拟请求，
                         # 但也写一条「余额不足」失败记录到下单记录里。
@@ -834,6 +835,7 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
                             market_label=plan.market_label,
                             outcome_name=plan.outcome_name,
                             event_id=plan.event_id,
+                            origin="auto_live",
                         )
                         # 先查真实余额：不足时也记一条失败单到下单记录，不静默跳过
                         shortfall = ""
@@ -1147,6 +1149,28 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
             return Response(COMMON_CSS.read_text(encoding="utf-8"),
                             media_type="text/css", headers=_NO_CACHE)
         return Response("", media_type="text/css", status_code=404)
+
+    @app.get("/novnc/{path:path}")
+    def novnc_assets(path: str = "") -> Response:
+        """按需提供 noVNC 静态文件（仅抓 token 的远程浏览器用）。"""
+        from ..betting.remote_view import novnc_dir
+        base = novnc_dir()
+        if base is None:
+            return Response("noVNC 未安装", status_code=404,
+                            media_type="text/plain; charset=utf-8")
+        rel = (path or "vnc.html").lstrip("/")
+        try:
+            base_res = base.resolve()
+            target = (base / rel).resolve()
+            if target != base_res and base_res not in target.parents:
+                return Response("not found", status_code=404)
+            if target.is_dir():
+                target = target / "index.html"
+            if not target.is_file():
+                return Response("not found", status_code=404)
+        except OSError:
+            return Response("not found", status_code=404)
+        return FileResponse(str(target), headers=_NO_CACHE)
 
     @app.get("/healthz")
     def healthz() -> dict:
@@ -1711,6 +1735,7 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
             "outcome_name": outcome_name,
             "selection": selection,
             "book": d.get("book") or "",
+            "origin": d.get("origin") or "",
             "simulated": bool(d.get("sandbox", True)),
             "real": bool(d.get("real", not d.get("sandbox", True))),
             "amount": d.get("stake"),
@@ -1999,7 +2024,8 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
                 odds=body.odds, amount=body.amount, selection=body.selection,
                 true_prob=body.true_prob, hedge_odds=body.hedge_odds,
                 match=body.match, market_label=body.market_label,
-                outcome_name=body.outcome_name, event_id=body.event_id))
+                outcome_name=body.outcome_name, event_id=body.event_id,
+                origin="manual"))
         except SandboxViolation as e:
             log.warning("手动下单被拒: %s", e)
             return JSONResponse({"ok": False, "msg": str(e)}, status_code=400)
@@ -2031,6 +2057,7 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
             "hedge_stake": r.hedge_stake,
             "hedge_profit": r.hedge_profit,
             "hedge_margin_pct": r.hedge_margin_pct,
+            "origin": "manual",
         }
         bet_log.append(row)
         if r.ok:
@@ -2080,7 +2107,8 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
                     selection=body.selection,
                     true_prob=body.true_prob, hedge_odds=body.hedge_odds,
                     match=body.match, market_label=body.market_label,
-                    outcome_name=body.outcome_name, event_id=body.event_id)
+                    outcome_name=body.outcome_name, event_id=body.event_id,
+                    origin="manual")
                 acc_recs = [r for r in recs
                             if str(r.get("account") or "") == a.name]
                 bal = (_account_balance_value(a)
@@ -2127,6 +2155,7 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
                 "ev": r.ev, "ev_pct": r.ev_pct,
                 "hedge_stake": r.hedge_stake, "hedge_profit": r.hedge_profit,
                 "hedge_margin_pct": r.hedge_margin_pct,
+                "origin": "manual",
             })
         return JSONResponse({
             "ok": True,
@@ -2638,6 +2667,74 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
         return JSONResponse({"ok": True, "browser": r.get("browser"),
                              "url": body.url or login_url or "https://doowhite-usa.com/",
                              "state": SESSION.state()})
+
+    @app.websocket("/api/bet/harvest/ws/{token}")
+    async def harvest_view_ws(sock: WebSocket, token: str) -> None:
+        """把 noVNC 的 WebSocket 转发到本机 websockify。
+
+        token 只在本轮抓取期间有效；远程显示组件只监听 127.0.0.1，
+        公网只能通过这个带 token 的代理路径访问。
+        """
+        from ..betting.harvest import SESSION
+        port = SESSION.remote_view_ws_port(token)
+        if not port:
+            await sock.close(code=1008)
+            return
+        try:
+            import websockets
+        except ImportError:
+            await sock.close(code=1011)
+            return
+        await sock.accept()
+        try:
+            upstream = await websockets.connect(
+                "ws://127.0.0.1:%d/websockify" % port, max_size=None)
+        except Exception as e:
+            log.warning("远程浏览器 WS 连接失败: %s", e)
+            try:
+                await sock.close(code=1011)
+            except Exception:
+                pass
+            return
+
+        async def client_to_upstream() -> None:
+            while True:
+                msg = await sock.receive()
+                if msg.get("type") == "websocket.disconnect":
+                    break
+                data = msg.get("bytes")
+                if data is None:
+                    data = msg.get("text")
+                if data is None:
+                    continue
+                await upstream.send(data)
+
+        async def upstream_to_client() -> None:
+            async for data in upstream:
+                if isinstance(data, bytes):
+                    await sock.send_bytes(data)
+                else:
+                    await sock.send_text(data)
+
+        tasks = [asyncio.create_task(client_to_upstream()),
+                 asyncio.create_task(upstream_to_client())]
+        try:
+            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        except WebSocketDisconnect:
+            pass
+        except Exception:
+            pass
+        finally:
+            for t in tasks:
+                t.cancel()
+            try:
+                await upstream.close()
+            except Exception:
+                pass
+            try:
+                await sock.close()
+            except Exception:
+                pass
 
     @app.get("/api/bet/harvest/state")
     def harvest_state() -> dict:

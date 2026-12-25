@@ -110,12 +110,12 @@
           <div class="tblwrap" style="max-height:34vh">
             <table>
               <thead><tr>
-                <th class="l">时间</th><th class="l">账号</th><th class="l">比赛 / 盘口 / 选项</th><th class="l">结果</th>
+                <th class="l">时间</th><th class="l">账号</th><th class="l">来源</th><th class="l">比赛 / 盘口 / 选项</th><th class="l">结果</th>
                 <th class="r">注额</th><th class="r">赔率</th>
                 <th class="r">赢时净赚</th><th class="r">EV</th>
                 <th class="r">对冲注 / 锁利</th><th class="l">出口 / 耗时</th>
               </tr></thead>
-              <tbody id="bet_log"><tr><td colspan="10" class="empty">还没有记录</td></tr></tbody>
+              <tbody id="bet_log"><tr><td colspan="11" class="empty">还没有记录</td></tr></tbody>
             </table>
           </div>
         </div>
@@ -300,6 +300,21 @@
     </div>
   </div>
 </main>
+
+<div id="rv_modal" class="modal rv-modal" hidden>
+  <div class="rv-box">
+    <div class="rv-hd">
+      <div class="rv-title"><b>远程浏览器</b>
+        <span id="rv_note" class="dim">请在窗口里完成登录/验证；抓到 token 后会自动关闭</span></div>
+      <div class="rv-actions">
+        <button class="sm" onclick="hideRemoteView()">隐藏</button>
+        <button class="sm danger" onclick="cancelHarvest()">取消抓取</button>
+      </div>
+    </div>
+    <iframe id="rv_frame" title="远程浏览器" allow="clipboard-read; clipboard-write"></iframe>
+  </div>
+</div>
+<div id="rv_open_btn" class="rv-fab" hidden onclick="showRemoteView()">远程浏览器</div>
 
 <div id="acct_modal" class="modal" hidden>
   <div class="modal-box">
@@ -1063,6 +1078,8 @@ async function saveProxy(){
 let betState = null;
 let acctNote = {};           // 每个账号卡片下方的临时消息（查余额 / 抓 token）
 let harvestTimer = null;     // 抓 token 的轮询定时器
+let rvUrl = '';              // 当前远程浏览器 iframe 地址
+let rvDismissed = '';        // 用户手动隐藏时的地址（不自动重弹）
 let manualPick = null;       // 手动选中的下注目标（不自动挑比赛）
 let pickOptions = [];        // 下拉框里的全部可选目标
 
@@ -1404,14 +1421,14 @@ function fmtLogTime(r){
   return `${key} ${hms}`;
 }
 
-// 把一条下单记录铺开成 10 列。数据可能来自 /api/bet/state 的 log，
+// 把一条下单记录铺开成 11 列。数据可能来自 /api/bet/state 的 log，
 // 也可能来自 /api/bet/records 的 items —— 字段形状是一样的。
 function renderBetLog(rows){
   lastRecordRows = rows || [];
   const body = $('bet_log');
   setAutoCollapsed('betlog_sec', !lastRecordRows.length);
   if (!lastRecordRows.length){
-    body.innerHTML = '<tr><td colspan="10" class="empty">还没有记录' +
+    body.innerHTML = '<tr><td colspan="11" class="empty">还没有记录' +
       '<br><span class="dim">点账号上的「注」下一笔，记录会落盘到 data/bet_records/bets.jsonl</span></td></tr>';
     return;
   }
@@ -1422,6 +1439,15 @@ function renderBetLog(rows){
       .filter(Boolean).join(' · ');
     const kindText = r.simulated === false ? '真实' : '模拟';
     const bookText = [r.book || '', kindText].filter(Boolean).join(' · ');
+    const origin = String(r.origin || '');
+    const originLabel = origin === 'manual' ? '手动'
+      : (origin === 'auto_sim' || origin === 'auto_live' || origin === 'auto')
+        ? '程序自动' : '未知';
+    const originCls = origin === 'manual' ? 'manual'
+      : (origin ? 'auto' : '');
+    const originTip = origin === 'auto_sim' ? '程序自动模拟下注'
+      : origin === 'auto_live' ? '程序自动真实下注'
+      : origin === 'manual' ? '面板手动下注' : '旧记录未标注来源';
     const win = (r.win_profit || r.win_profit === 0)
       ? `<span class="${r.win_profit > 0 ? 'pos' : 'dim'}">${r.win_profit > 0 ? '+' : ''}${fmt(r.win_profit, 1)}</span>`
       : '<span class="dim">—</span>';
@@ -1466,6 +1492,7 @@ function renderBetLog(rows){
     return `<tr class="${ok ? 'row-ok' : 'row-fail'}">
       <td class="l dim" style="white-space:nowrap" title="${esc((r.time || '').toString())}">${esc(fmtLogTime(r))}</td>
       <td class="l">${esc(r.account)}</td>
+      <td class="l"><span class="badge ${originCls}" title="${esc(originTip)}">${originLabel}</span></td>
       <td class="l" style="font-size:11.5px;min-width:130px">
         <div><b>${esc(matchName || '未知比赛')}</b></div>
         ${matchTail ? `<div class="dim" style="font-size:10.5px">${esc(matchTail)}</div>` : ''}
@@ -1509,7 +1536,7 @@ async function deleteRecord(ts){
 async function clearRecords(){
   if (!confirm('归档当前下单记录？\n\n会把 data/bet_records/bets.jsonl 改名成 .bak 保留，不直接删除。')) return;
   const j = await postBet('/api/bet/clear?all=1', {});
-  $('bet_log').innerHTML = '<tr><td colspan="10" class="empty">还没有记录</td></tr>';
+  $('bet_log').innerHTML = '<tr><td colspan="11" class="empty">还没有记录</td></tr>';
   $('betlog_note').textContent = '';
   msg('bet_msg', j.ok ? ('✓ 已归档 ' + (j.archived || '（本来就没有记录）')) : '✗ 清空失败', j.ok ? 'ok' : 'bad');
 }
@@ -1949,6 +1976,48 @@ async function submitAccount(){
   }
 }
 
+// 远程浏览器（服务器没有 DISPLAY 时，把 noVNC 嵌进面板）
+function syncRemoteView(st){
+  const rv = (st && st.remote_view) || {};
+  const url = rv.ready && rv.url ? rv.url : '';
+  if (!url){
+    if (rvUrl) closeRemoteView();
+    return;
+  }
+  if (url === rvUrl) return;
+  rvUrl = url;
+  rvDismissed = '';
+  $('rv_frame').src = url;
+  $('rv_modal').hidden = false;
+  $('rv_open_btn').hidden = true;
+  $('rv_note').textContent = '请在窗口里完成登录/人机验证；抓到 token 后会自动关闭';
+}
+function showRemoteView(){
+  if (!rvUrl) return;
+  rvDismissed = '';
+  $('rv_modal').hidden = false;
+  $('rv_open_btn').hidden = true;
+  if ($('rv_frame').src !== rvUrl) $('rv_frame').src = rvUrl;
+}
+function hideRemoteView(){
+  rvDismissed = rvUrl;
+  $('rv_modal').hidden = true;
+  $('rv_open_btn').hidden = !rvUrl;
+}
+function closeRemoteView(){
+  rvUrl = '';
+  rvDismissed = '';
+  $('rv_modal').hidden = true;
+  $('rv_open_btn').hidden = true;
+  const f = $('rv_frame');
+  if (f) f.src = 'about:blank';
+}
+async function cancelHarvest(){
+  try{ await fetch('/api/bet/harvest/cancel', {method:'POST'}); }catch(e){}
+  closeRemoteView();
+  msg('bet_msg', '已取消抓取', '');
+}
+
 // 轮询抓取进度，抓到就自动应用 + 查余额
 function pollHarvest(name){
   clearInterval(harvestTimer);
@@ -1956,6 +2025,7 @@ function pollHarvest(name){
     try{
       const r = await fetch('/api/bet/harvest/state');
       const st = (await r.json()).state || {};
+      syncRemoteView(st);
       acctNote[name] = {text: `抓取中：${st.status || '…'}（已等 ${st.elapsed || 0}s）`, cls: 'dim'};
       if (betState) renderBet(betState);
       msg('bet_msg', `抓取中：${st.status || '…'}（已等 ${st.elapsed || 0}s）`, '');
@@ -1963,6 +2033,7 @@ function pollHarvest(name){
       if (!st.running){
         clearInterval(harvestTimer);
         harvestTimer = null;
+        closeRemoteView();
         if (st.has_token){
           const a = await postBet('/api/bet/harvest/apply', {name});
           if (a.ok){
@@ -2008,6 +2079,7 @@ async function checkBalance(name){
 }
 
 async function harvestFor(name){
+  closeRemoteView();
   acctNote[name] = {text: '正在自动抓取 token…', cls: 'dim'};
   if (betState) renderBet(betState);
   msg('bet_msg', '正在自动抓取 token（自动登录并进入电竞）…', '');
