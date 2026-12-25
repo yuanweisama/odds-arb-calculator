@@ -1,0 +1,28 @@
+[
+  {
+    "id": 9001,
+    "type": "matchup",
+    "isLive": false,
+    "league": {"name": "CS2 - PGL Major"},
+    "participants": [
+      {"alignment": "home", "name": "Natus Vincere"},
+      {"alignment": "away", "name": "FaZe Clan"}
+    ]
+  },
+  {
+    "id": 9002,
+    "type": "matchup",
+    "isLive": true,
+    "league": {"name": "League of Legends - LCK"},
+    "participants": [
+      {"alignment": "home", "name": "T1"},
+      {"alignment": "away", "name": "Gen.G"}
+    ]
+  },
+  {
+    "id": 9003,
+    "type": "special",
+    "league": {"name": "CS2 - PGL Major"},
+    "participants": []
+  }
+]

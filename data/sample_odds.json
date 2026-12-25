@@ -1,0 +1,398 @@
+[
+  {
+    "source": "pinnacle",
+    "event_id": "P1001",
+    "game": "CSGO",
+    "league": "PGL Major",
+    "home": "NAVI",
+    "away": "FaZe",
+    "start_time": "2026-12-07T12:39:50.983123+00:00",
+    "live": true,
+    "markets": [
+      {
+        "market_type": "match_ml",
+        "name": "Match Winner",
+        "line": null,
+        "map_index": null,
+        "outcomes": [
+          {
+            "key": "home",
+            "name": "NAVI",
+            "odds": 1.6
+          },
+          {
+            "key": "away",
+            "name": "FaZe",
+            "odds": 2.51
+          }
+        ]
+      },
+      {
+        "market_type": "map_handicap",
+        "name": "Map 1 Handicap",
+        "line": -1.5,
+        "map_index": 1,
+        "outcomes": [
+          {
+            "key": "home",
+            "name": "NAVI -1.5",
+            "odds": 1.97
+          },
+          {
+            "key": "away",
+            "name": "FaZe +1.5",
+            "odds": 1.94
+          }
+        ]
+      },
+      {
+        "market_type": "map_total",
+        "name": "Map 1 Total",
+        "line": 2.5,
+        "map_index": 1,
+        "outcomes": [
+          {
+            "key": "over",
+            "name": "Over 2.5",
+            "odds": 1.82
+          },
+          {
+            "key": "under",
+            "name": "Under 2.5",
+            "odds": 2.1
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "source": "pinnacle",
+    "event_id": "P1002",
+    "game": "LOL",
+    "league": "LCK",
+    "home": "T1",
+    "away": "GEN",
+    "start_time": "2026-12-07T13:39:50.983123+00:00",
+    "live": false,
+    "markets": [
+      {
+        "market_type": "match_ml",
+        "name": "Match Winner",
+        "line": null,
+        "map_index": null,
+        "outcomes": [
+          {
+            "key": "home",
+            "name": "T1",
+            "odds": 2.17
+          },
+          {
+            "key": "away",
+            "name": "GEN",
+            "odds": 1.77
+          }
+        ]
+      },
+      {
+        "market_type": "map_handicap",
+        "name": "Map 1 Handicap",
+        "line": -1.5,
+        "map_index": 1,
+        "outcomes": [
+          {
+            "key": "home",
+            "name": "T1 -1.5",
+            "odds": 2.06
+          },
+          {
+            "key": "away",
+            "name": "GEN +1.5",
+            "odds": 1.85
+          }
+        ]
+      },
+      {
+        "market_type": "map_total",
+        "name": "Map 1 Total",
+        "line": 2.5,
+        "map_index": 1,
+        "outcomes": [
+          {
+            "key": "over",
+            "name": "Over 2.5",
+            "odds": 2.01
+          },
+          {
+            "key": "under",
+            "name": "Under 2.5",
+            "odds": 1.89
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "source": "pinnacle",
+    "event_id": "P1003",
+    "game": "DOTA2",
+    "league": "ESL One",
+    "home": "Team Spirit",
+    "away": "LGD",
+    "start_time": "2026-12-07T14:39:50.983123+00:00",
+    "live": false,
+    "markets": [
+      {
+        "market_type": "match_ml",
+        "name": "Match Winner",
+        "line": null,
+        "map_index": null,
+        "outcomes": [
+          {
+            "key": "home",
+            "name": "Team Spirit",
+            "odds": 1.43
+          },
+          {
+            "key": "away",
+            "name": "LGD",
+            "odds": 3.05
+          }
+        ]
+      },
+      {
+        "market_type": "map_handicap",
+        "name": "Map 1 Handicap",
+        "line": -1.5,
+        "map_index": 1,
+        "outcomes": [
+          {
+            "key": "home",
+            "name": "Team Spirit -1.5",
+            "odds": 2.55
+          },
+          {
+            "key": "away",
+            "name": "LGD +1.5",
+            "odds": 1.58
+          }
+        ]
+      },
+      {
+        "market_type": "map_total",
+        "name": "Map 1 Total",
+        "line": 2.5,
+        "map_index": 1,
+        "outcomes": [
+          {
+            "key": "over",
+            "name": "Over 2.5",
+            "odds": 2.09
+          },
+          {
+            "key": "under",
+            "name": "Under 2.5",
+            "odds": 1.83
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "source": "soft",
+    "event_id": "S2001",
+    "game": "CSGO",
+    "league": "PGL Major",
+    "home": "Natus Vincere",
+    "away": "FaZe Clan",
+    "start_time": "2026-12-07T12:39:50.983123+00:00",
+    "live": true,
+    "markets": [
+      {
+        "market_type": "match_ml",
+        "name": "Match Winner",
+        "line": null,
+        "map_index": null,
+        "outcomes": [
+          {
+            "key": "home",
+            "name": "Natus Vincere",
+            "odds": 1.54
+          },
+          {
+            "key": "away",
+            "name": "FaZe Clan",
+            "odds": 2.43
+          }
+        ]
+      },
+      {
+        "market_type": "map_handicap",
+        "name": "Map 1 Handicap",
+        "line": -1.5,
+        "map_index": 1,
+        "outcomes": [
+          {
+            "key": "home",
+            "name": "Natus Vincere -1.5",
+            "odds": 2.13
+          },
+          {
+            "key": "away",
+            "name": "FaZe Clan +1.5",
+            "odds": 1.87
+          }
+        ]
+      },
+      {
+        "market_type": "map_total",
+        "name": "Map 1 Total",
+        "line": 2.5,
+        "map_index": 1,
+        "outcomes": [
+          {
+            "key": "over",
+            "name": "Over 2.5",
+            "odds": 1.76
+          },
+          {
+            "key": "under",
+            "name": "Under 2.5",
+            "odds": 2.03
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "source": "soft",
+    "event_id": "S2002",
+    "game": "LOL",
+    "league": "LCK",
+    "home": "T1",
+    "away": "Gen.G",
+    "start_time": "2026-12-07T13:39:50.983123+00:00",
+    "live": false,
+    "markets": [
+      {
+        "market_type": "match_ml",
+        "name": "Match Winner",
+        "line": null,
+        "map_index": null,
+        "outcomes": [
+          {
+            "key": "home",
+            "name": "T1",
+            "odds": 2.1
+          },
+          {
+            "key": "away",
+            "name": "Gen.G",
+            "odds": 1.71
+          }
+        ]
+      },
+      {
+        "market_type": "map_handicap",
+        "name": "Map 1 Handicap",
+        "line": -1.5,
+        "map_index": 1,
+        "outcomes": [
+          {
+            "key": "home",
+            "name": "T1 -1.5",
+            "odds": 1.99
+          },
+          {
+            "key": "away",
+            "name": "Gen.G +1.5",
+            "odds": 1.79
+          }
+        ]
+      },
+      {
+        "market_type": "map_total",
+        "name": "Map 1 Total",
+        "line": 2.5,
+        "map_index": 1,
+        "outcomes": [
+          {
+            "key": "over",
+            "name": "Over 2.5",
+            "odds": 1.95
+          },
+          {
+            "key": "under",
+            "name": "Under 2.5",
+            "odds": 1.83
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "source": "soft",
+    "event_id": "S2003",
+    "game": "DOTA2",
+    "league": "ESL One",
+    "home": "Spirit",
+    "away": "PSG.LGD",
+    "start_time": "2026-12-07T14:39:50.983123+00:00",
+    "live": false,
+    "markets": [
+      {
+        "market_type": "match_ml",
+        "name": "Match Winner",
+        "line": null,
+        "map_index": null,
+        "outcomes": [
+          {
+            "key": "home",
+            "name": "Spirit",
+            "odds": 1.39
+          },
+          {
+            "key": "away",
+            "name": "PSG.LGD",
+            "odds": 3.33
+          }
+        ]
+      },
+      {
+        "market_type": "map_handicap",
+        "name": "Map 1 Handicap",
+        "line": -1.5,
+        "map_index": 1,
+        "outcomes": [
+          {
+            "key": "home",
+            "name": "Spirit -1.5",
+            "odds": 2.46
+          },
+          {
+            "key": "away",
+            "name": "PSG.LGD +1.5",
+            "odds": 1.53
+          }
+        ]
+      },
+      {
+        "market_type": "map_total",
+        "name": "Map 1 Total",
+        "line": 2.5,
+        "map_index": 1,
+        "outcomes": [
+          {
+            "key": "over",
+            "name": "Over 2.5",
+            "odds": 2.02
+          },
+          {
+            "key": "under",
+            "name": "Under 2.5",
+            "odds": 1.77
+          }
+        ]
+      }
+    ]
+  }
+]

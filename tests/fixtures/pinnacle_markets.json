@@ -1,0 +1,57 @@
+[
+  {
+    "matchupId": 9001,
+    "id": 501,
+    "type": "moneyline",
+    "period": 0,
+    "status": "open",
+    "prices": [
+      {"designation": "home", "price": -150},
+      {"designation": "away", "price": 130}
+    ]
+  },
+  {
+    "matchupId": 9001,
+    "id": 502,
+    "type": "spread",
+    "period": 1,
+    "status": "open",
+    "prices": [
+      {"designation": "home", "points": -1.5, "price": 105},
+      {"designation": "away", "points": 1.5, "price": -125}
+    ]
+  },
+  {
+    "matchupId": 9001,
+    "id": 503,
+    "type": "total",
+    "period": 1,
+    "status": "open",
+    "prices": [
+      {"designation": "over", "points": 2.5, "price": -110},
+      {"designation": "under", "points": 2.5, "price": -110}
+    ]
+  },
+  {
+    "matchupId": 9002,
+    "id": 504,
+    "type": "moneyline",
+    "period": 0,
+    "status": "closed",
+    "prices": [
+      {"designation": "home", "price": -120},
+      {"designation": "away", "price": 100}
+    ]
+  },
+  {
+    "matchupId": 9002,
+    "id": 505,
+    "type": "moneyline",
+    "period": 1,
+    "status": "open",
+    "prices": [
+      {"designation": "home", "price": 100},
+      {"designation": "away", "price": -120}
+    ]
+  }
+]

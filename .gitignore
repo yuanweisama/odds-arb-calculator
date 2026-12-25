@@ -1,0 +1,27 @@
+# 本地配置与凭证：绝不提交
+config.yaml
+.env
+*.local.yaml
+
+# Python / 测试缓存
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+*.egg-info/
+
+# 运行数据与日志
+logs/
+.tmp/
+.cache/
+data/bet_records/
+data/site_recon/
+data/*.json.tmp
+config.yaml.tmp
+
+# 打包产物
+build/
+dist/
+*.spec
+*.pdb

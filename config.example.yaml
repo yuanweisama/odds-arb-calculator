@@ -1,0 +1,125 @@
+# 复制为 config.yaml 后按需修改：cp config.example.yaml config.yaml
+# 真实凭证不要写进本文件：token 放 ~/.dsh/，账号密码放 ~/.dsh/doowhite_accounts.json。
+local:
+  host: 127.0.0.1
+  port: 8800
+  poll_sec: 5
+
+sources:
+  mode: live
+  # 目标机器没有本地 Clash/代理：抓取侧全部直连。
+  # 只有下注侧账号仍走 ~/.dsh/proxy_pool（泰国 IP 池）。
+  fetch_proxy:
+    enabled: false
+    value: ""
+  proxy_pool:
+    enabled: true
+    file: ~/.dsh/proxy_pool
+    assign_accounts: true
+  books:
+    soft:
+      type: doowhite
+      enabled: true
+      token: ""
+      public_token: ""
+      api_v4_url: https://api-v4.yvqi4n.com
+      origin: https://gc.yvqi4n.com
+      endpoint: events
+      max_pages: 1
+      page_size: 60
+      timeout: 15
+      proxy: ""
+      direct: true
+    pinnacle:
+      type: pinnacle
+      enabled: true
+      api_key: ""
+      base_url: https://guest.api.arcadia.pinnacle.com
+      origin: https://www.pinnacle.com
+      proxy: ""
+      direct: true
+      sport_id: 12
+      device_uuid: arb-tool-0001
+      timeout: 20
+    soft2:
+      type: doowhite
+      enabled: true
+      token: ""
+      public_token: ""
+      token_file: ~/.dsh/victor999_token
+      public_token_file: ~/.dsh/golden456_public_token
+      api_v4_url: https://api-v4.tf-api-rr3h.com
+      origin: https://gc.tf-api-6oad.com
+      endpoint: events
+      max_pages: 1
+      page_size: 60
+      timeout: 15
+      proxy: ""
+      direct: true
+
+data_file: data/sample_odds.json
+
+strategy:
+  decision_mode: surebet
+  devig_method: power
+  min_odds: 1.1
+  max_odds: 6.0
+  min_profit_pct: 1.0
+  max_profit_pct: 200.0
+  min_ev_pct: 1.0
+  min_pin_odds: 1.2
+  max_pin_odds: 4.0
+  fixed_stake: 500.0
+  bankroll: 1000.0
+  low_odds_stake: 50.0
+  max_stake: 800.0
+  stake_tiers:
+    - max_odds: 1.7
+      fraction: 0.05
+    - max_odds: 99.0
+      fraction: 0.035
+  bet_max_age_sec: 15.0
+  odds_max_age_sec: 45.0
+  bet_interval_sec: 180.0
+  max_bets_per_match: 1
+  bet_limit_scope: market
+  max_total_stake: 0.0
+  max_total_bets: 0
+  min_balance: 0.0
+  max_balance: 0.0
+  no_live_rebet: false
+
+betting:
+  enabled: true
+  sandbox_base: http://127.0.0.1:18080
+  timeout: 10
+  allow_shared_proxy: false
+  record: true
+  record_file: data/bet_records/bets.jsonl
+  # 公开模板默认关闭真实下注；确认账号/上限后再改成 true。
+  live_enabled: false
+  live_max_stake: 50
+  live_max_bets_per_day: 20
+  # 账号在面板里添加，或参考下面字段自行填写（不要提交含密码/token 的 config.yaml）：
+  # accounts:
+  #   - name: account1
+  #     proxy: ""
+  #     note: ""
+  #     token: ""
+  #     enabled: true
+  #     username: ""
+  #     sandbox: false
+  #     login_url: https://example.com/
+  #     token_file: ~/.dsh/account1_token
+  #     book: soft2
+  #     api_url: https://api.tf-api-rr3h.com
+  accounts: []
+  max_workers: 4
+  auto_sim_enabled: true
+  auto_sim_max_bets_per_day: 0
+  sandbox_port: 18080
+
+matching:
+  threshold: 0.7
+
+team_aliases: {}

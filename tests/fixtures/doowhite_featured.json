@@ -1,0 +1,105 @@
+{
+  "results": [
+    {
+      "event_id": "DW1001",
+      "game_name": "CS2",
+      "competition_name": "PGL Major",
+      "start_datetime_utc": "2026-12-08T10:00:00+00",
+      "in_play": "true",
+      "home": {"team_name": "NAVI"},
+      "away": {"team_name": "FaZe"},
+      "markets": [
+        {
+          "market_id": 11,
+          "market_type_name": "MAP HANDICAP",
+          "map_num": 1,
+          "selection": [
+            {
+              "status": "open",
+              "bet_type_selection": "home",
+              "bet_type_selection_name": "NAVI -1.5",
+              "name": "NAVI -1.5",
+              "euro_odds": "2.10",
+              "malay_odds": "1.10",
+              "handicap": "-1.5",
+              "line": ""
+            },
+            {
+              "status": "open",
+              "bet_type_selection": "away",
+              "bet_type_selection_name": "FaZe +1.5",
+              "name": "FaZe +1.5",
+              "euro_odds": 1.8,
+              "malay_odds": "-0.55",
+              "handicap": "1.5",
+              "line": ""
+            },
+            {
+              "status": "locked",
+              "bet_type_selection": "draw",
+              "bet_type_selection_name": "Draw",
+              "euro_odds": 3.2
+            }
+          ]
+        },
+        {
+          "market_id": 12,
+          "market_type_name": "WINNER",
+          "map_num": null,
+          "selection": [
+            {"status": "open", "bet_type_selection": "home", "bet_type_selection_name": "NAVI", "euro_odds": 1.6},
+            {"status": "open", "bet_type_selection": "away", "bet_type_selection_name": "FaZe", "euro_odds": 2.5}
+          ]
+        },
+        {
+          "market_id": 13,
+          "market_type_name": "TOTAL",
+          "map_num": 1,
+          "selection": [
+            {"status": "open", "bet_type_selection": "over", "bet_type_selection_name": "Over 2.5", "euro_odds": 1.9, "handicap": "2.5"},
+            {"status": "open", "bet_type_selection": "under", "bet_type_selection_name": "Under 2.5", "euro_odds": 1.9, "handicap": "2.5"}
+          ]
+        },
+        {
+          "market_id": 14,
+          "market_type_name": "THREE WAY",
+          "map_num": null,
+          "selection": [
+            {"status": "open", "bet_type_selection": "home", "euro_odds": 2.0},
+            {"status": "open", "bet_type_selection": "away", "euro_odds": 3.0},
+            {"status": "open", "bet_type_selection": "draw", "euro_odds": 3.4}
+          ]
+        }
+      ]
+    },
+    {
+      "event_id": "DW1002",
+      "game_name": "LEAGUE OF LEGENDS",
+      "competition_name": "LCK",
+      "start_datetime_utc": "2026-12-08T12:00:00Z",
+      "in_play": false,
+      "home": {"team_name": "T1"},
+      "away": {"team_name": "Gen.G"},
+      "markets": [
+        {
+          "market_id": 21,
+          "market_type_name": "WINNER",
+          "map_num": null,
+          "selection": [
+            {"status": "open", "bet_type_selection": "home", "euro_odds": 2.05},
+            {"status": "open", "bet_type_selection": "away", "euro_odds": 1.72}
+          ]
+        }
+      ]
+    },
+    {
+      "event_id": "DW1003",
+      "game_name": "DOTA2",
+      "competition_name": "ESL One",
+      "home": {"team_name": "Spirit"},
+      "away": {},
+      "markets": []
+    }
+  ],
+  "next": null
+}
