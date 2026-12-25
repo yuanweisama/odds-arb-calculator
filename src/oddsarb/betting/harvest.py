@@ -394,6 +394,7 @@ class HarvestSession:
             log.exception("抓取异常: %s: %s", type(e).__name__, e)
             self._set(status="出错", error="%s: %s" % (type(e).__name__, e))
         finally:
+            self.stop_remote_view()
             self._set(running=False)
             self._started_at = 0.0
 

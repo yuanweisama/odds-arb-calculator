@@ -113,8 +113,10 @@ def main(argv: list[str] | None = None) -> int:
                  ok, ("[%s]" % bk) if bk else "", (" " + tag) if tag else ""))
         md = (r.get("request_body") or {}).get("market_id")
         if md is not None:
-            print("    └ 盘口 %s · 出口 %s · %sms · 线程 %s"
-                  % (md, r.get("proxy") or "直连",
+            src = {"manual": "手动", "auto_sim": "程序自动模拟",
+                   "auto_live": "程序自动真实"}.get(str(d.get("origin") or ""), "未知")
+            print("    └ 盘口 %s · 来源 %s · 出口 %s · %sms · 线程 %s"
+                  % (md, src, r.get("proxy") or "直连",
                      _f(r.get("latency_ms"), 0), r.get("thread") or "—"))
 
     print("-" * 100)
