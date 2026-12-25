@@ -26,6 +26,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from ..sources.ps3838 import DEFAULT_BASE_URL as PS3838_BASE_URL
 from ..sources.ps3838 import clean_auth_headers, save_session_cookies
@@ -182,6 +183,62 @@ def _is_ps3838(url: str) -> bool:
     except Exception:
         host = (url or "").lower()
     return "ps3838" in host
+
+
+def _playwright_proxy(proxy: str | None) -> dict[str, str] | None:
+    """把 ``http://user:pass@host:port`` 拆成 Playwright 需要的字段。
+
+    Playwright 的 ``proxy.server`` 不接受内嵌账号密码；必须把
+    username/password 单独传，否则 Chromium 会连不上代理。
+    """
+    if not proxy:
+        return None
+    raw = str(proxy).strip()
+    if not raw:
+        return None
+    if "://" not in raw:
+        raw = "http://" + raw
+    try:
+        u = urlsplit(raw)
+    except Exception:
+        return {"server": str(proxy)}
+    if u.username is None and u.password is None:
+        return {"server": str(proxy)}
+    host = u.hostname or ""
+    if not host:
+        return {"server": str(proxy)}
+    server = "%s://%s" % (u.scheme or "http", host)
+    if u.port:
+        server += ":%d" % u.port
+    out: dict[str, str] = {"server": server}
+    if u.username is not None:
+        out["username"] = unquote(u.username)
+    if u.password is not None:
+        out["password"] = unquote(u.password)
+    return out
+
+
+def _launch_url_token(url: str) -> tuple[str, str]:
+    """从 /v8/launch 地址里提取足够长的 token（只作兜底）。
+
+    很多白标的 launch 地址带 ``token=...``；短 token（如 TFG-xxx）
+    往往只是游戏启动票据，不是 API token，所以只接受 >=60 字符的值。
+    """
+    try:
+        sp = urlsplit(url or "")
+    except Exception:
+        return "", ""
+    if "launch" not in (sp.path or "").lower() and "launch" not in (sp.hostname or "").lower():
+        return "", ""
+    q = parse_qs(sp.query)
+    for key in ("token", "game_launch_token", "access_token", "jwt", "auth"):
+        val = (q.get(key) or [""])[0].strip()
+        if len(val) >= 60:
+            host = sp.hostname or ""
+            if host.startswith(("gc.", "api-v4.", "api.", "ws.", "api-m.")):
+                host = host.split(".", 1)[1]
+            return val, host
+    return "", ""
 
 
 # ---------------------------------------------------------------- 会话
@@ -382,9 +439,14 @@ class HarvestSession:
         # 拦截后面的供应商/游戏卡片点击。纯展示浮层直接移除，不绕验证码。
         try:
             page.evaluate("""() => {
-              document.querySelectorAll(
-                '.popup-promote-warpper, .popup-promote-open'
-              ).forEach(e => e.remove());
+              const sels = '.popup-promote-warpper, .popup-promote-open, #memberPopup, .member-popup-content';
+              document.querySelectorAll(sels).forEach(e => {
+                const modal = e.closest ? e.closest('.modal') : null;
+                (modal || e).remove();
+              });
+              document.querySelectorAll('.modal-backdrop').forEach(e => e.remove());
+              document.body.classList.remove('modal-open');
+              document.body.style.overflow = '';
             }""")
         except Exception:
             pass
@@ -392,7 +454,10 @@ class HarvestSession:
             if not self._click_visible(
                     page,
                     ('button:has-text("ปิด")', 'button:has-text("关闭")',
-                     'button:has-text("Close")', 'button:has-text("×")'),
+                     'button:has-text("Close")', 'button:has-text("×")',
+                     '#memberPopup .btn-close',
+                     '.modal.show .btn-close',
+                     '.modal.show [data-bs-dismiss="modal"]'),
                     last=True, timeout=1500):
                 break
             try:
@@ -491,11 +556,19 @@ class HarvestSession:
                 'button:has-text("电竞")',
                 'button:has-text("อีสปอร์ต")'), max_wait=5):
             try:
-                from urllib.parse import urlsplit
                 u = urlsplit(page.url or "")
                 base = "%s://%s" % (u.scheme, u.netloc)
-                page.goto(base + "/?activeCat=sport",
-                          wait_until="domcontentloaded", timeout=30000)
+                candidates = [base + "/?activeCat=sport"]
+                if "/member" in (u.path or ""):
+                    candidates.insert(0, base + "/member#/games/sport")
+                for cand in candidates:
+                    page.goto(cand, wait_until="domcontentloaded", timeout=30000)
+                    try:
+                        page.wait_for_timeout(1500)
+                    except Exception:
+                        pass
+                    if "sport" in (page.url or "").lower():
+                        break
             except Exception:
                 pass
         try:
@@ -514,12 +587,26 @@ class HarvestSession:
             'button.thumbnail-provider-wrapepr:has-text("TFE Sport")',
             'button:has-text("TFE Sport")',
             'button:has-text("TFE")',
+            # theone2 / gm88 模板：供应商卡片文字是 TFGaming
+            'div.game-item:has-text("TFGaming")',
+            'div.game-item:has-text("TF Gaming")',
+            'div.game-item:has-text("TFG")',
+            '[class*="game-item"]:has-text("TFGaming")',
+            '[class*="game-item"]:has-text("TF Gaming")',
+            '[class*="provider"]:has-text("TFGaming")',
+            '[class*="provider"]:has-text("TF Gaming")',
+            '[class*="provider"]:has-text("TF-Esport")',
+            'a:has-text("TFGaming")',
+            'button:has-text("TFGaming")',
         )
         tfe_all_selectors = tfe_wrapper_selectors + (
             '[class*="provider"]:has(img[alt*="TF-Esport" i])',
             '[class*="provider"]:has(img[alt*="tfe" i])',
             'img[alt*="TF-Esport" i]',
             'img[alt*="tfe" i]',
+            'img[alt*="TFGaming" i]',
+            'img[src*="/SPORT/tfg" i]',
+            'img[src*="/sport/tfg" i]',
         )
         # 2) 有的站（ufa432）首页直接能点 TFE Sport；没有就先进 Goatsport
         clicked_tfe = self._wait_click(page, tfe_wrapper_selectors, max_wait=2)
@@ -549,7 +636,16 @@ class HarvestSession:
                 '.game-card--mozart',
                 'div.game-card-wrapper:has(img[src*="/games/"])',
                 '.game-card',
-                'img[src*="/games/"]'), max_wait=8):
+                'img[src*="/games/"]',
+                # theone2 / gm88 模板：供应商页下是「เล่น / Play」按钮
+                'div.game-item.game-list button.btn-action-game-sub',
+                'button.btn-action-game-sub',
+                '.card-game-sub-item button',
+                'div.game-item.game-list',
+                'button:has-text("เล่น")',
+                'button:has-text("Play")',
+                'button:has-text("进入")',
+                'button:has-text("開始")'), max_wait=8):
             try:
                 page.wait_for_timeout(1200)
             except Exception:
@@ -696,7 +792,9 @@ class HarvestSession:
                     "viewport": {"width": 1440, "height": 900},
                 }
                 if proxy:
-                    kwargs["proxy"] = {"server": proxy}
+                    pxy = _playwright_proxy(proxy)
+                    if pxy:
+                        kwargs["proxy"] = pxy
                 exe = chrome or find_browser()
                 if exe:
                     kwargs["executable_path"] = exe
@@ -720,6 +818,15 @@ class HarvestSession:
                             if "game-client" in req.url or not hit.get("token"):
                                 hit["token"] = tok
                                 hit["host"] = req.url.split("://")[-1].split("/")[0]
+                            if pub:
+                                hit["public"] = pub
+                    elif not hit.get("token"):
+                        # 有些白标把 API token 放在 /v8/launch?... 里，
+                        # 页面本身还没发起带 Authorization 的请求时也能兜底。
+                        tok2, host2 = _launch_url_token(req.url)
+                        if tok2:
+                            hit["token"] = tok2
+                            hit["host"] = host2 or req.url.split("://")[-1].split("/")[0]
                             if pub:
                                 hit["public"] = pub
 
@@ -820,7 +927,9 @@ class HarvestSession:
                     "viewport": {"width": 1440, "height": 900},
                 }
                 if proxy:
-                    kwargs["proxy"] = {"server": proxy}
+                    pxy = _playwright_proxy(proxy)
+                    if pxy:
+                        kwargs["proxy"] = pxy
                 # 显式传可执行文件路径 —— 服务进程不一定有
                 # PLAYWRIGHT_BROWSERS_PATH，playwright 默认会去找 ~/.cache 下的
                 exe = chrome or find_browser()
@@ -842,16 +951,22 @@ class HarvestSession:
                     if pub and not hit.get("public"):
                         hit["public"] = pub
                     auth = str(hdrs.get("authorization") or "")
-                    if not auth.lower().startswith("token "):
-                        return
-                    tok = auth[6:].strip()
-                    if len(tok) < 60:
-                        return
-                    if "game-client" in req.url or not hit.get("token"):
-                        hit["token"] = tok
-                        hit["host"] = req.url.split("://")[-1].split("/")[0]
-                        if pub:
-                            hit["public"] = pub
+                    if auth.lower().startswith("token "):
+                        tok = auth[6:].strip()
+                        if len(tok) >= 60:
+                            if "game-client" in req.url or not hit.get("token"):
+                                hit["token"] = tok
+                                hit["host"] = req.url.split("://")[-1].split("/")[0]
+                                if pub:
+                                    hit["public"] = pub
+                            return
+                    if not hit.get("token"):
+                        tok2, host2 = _launch_url_token(req.url)
+                        if tok2:
+                            hit["token"] = tok2
+                            hit["host"] = host2 or req.url.split("://")[-1].split("/")[0]
+                            if pub:
+                                hit["public"] = pub
 
                 ctx.on("request", on_request)
 

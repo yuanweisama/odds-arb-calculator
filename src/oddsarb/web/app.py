@@ -2069,7 +2069,11 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
             data_age = _snapshot_data_age()
             reqs = []
             skipped: list[str] = []
+            ps_names = _ps3838_names()
             for a in account_pool.enabled():
+                if a.name in ps_names:
+                    skipped.append("%s: 平博账号只用于行情，跳过下注" % a.name)
+                    continue
                 req = BetRequest(
                     account=a.name, market_id=body.market_id,
                     odds=body.odds, amount=body.amount,
@@ -2607,10 +2611,20 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
         if _is_ps3838(target_url):
             # 平博登录要等验证码/OTP，给足时间，别在登录中途被超时复位
             timeout = max(timeout, 600)
+        proxy = body.proxy or fetch_proxy(cfg) or ""
+        # 抓取侧没配全局代理时，真实账号退回它自己的固定出口：
+        # 有些白标（如 theone2）会对机房 IP 做地区限制，直连抓不到 token。
+        if not proxy and acct_name and account_pool is not None:
+            try:
+                acc = account_pool.get(acct_name)
+                if acc is not None and not acc.sandbox and acc.proxy:
+                    proxy = acc.proxy
+            except Exception:
+                pass
         r = SESSION.start(url=target_url,
                           chrome=body.chrome or None,
                           timeout=timeout,
-                          proxy=body.proxy or fetch_proxy(cfg) or None,
+                          proxy=proxy or None,
                           username=username, password=password,
                           profile_dir=profile_dir,
                           account_name=acct_name)

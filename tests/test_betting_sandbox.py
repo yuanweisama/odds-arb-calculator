@@ -797,7 +797,7 @@ def test_state_and_proxy_pool_show_passwords_plaintext(tmp_path, monkeypatch):
                     "record": False,
                     "accounts": [{
                         "name": "real1",
-                        "proxy": "http://puser:ppass@203.0.113.10:8000",
+                        "proxy": "http://puser:ppass@185.182.131.90:8000",
                         "token": "t1", "sandbox": False, "enabled": True,
                         "api_url": "",
                     }]},
@@ -809,7 +809,7 @@ def test_state_and_proxy_pool_show_passwords_plaintext(tmp_path, monkeypatch):
         st = c.get("/api/bet/state").json()
         acc = st["accounts"][0]
         assert acc["saved_password"] == "secret-login"
-        assert acc["proxy"] == "http://puser:ppass@203.0.113.10:8000"
+        assert acc["proxy"] == "http://puser:ppass@185.182.131.90:8000"
         pl = c.get("/api/proxy/pool").json()
         assert pl["proxies"] == ["http://pooluser:poolpass@1.2.3.4:8000"]
         # 自动模拟默认关闭；每日上限默认不限（0），可由面板设置并持久化返回
@@ -1197,6 +1197,45 @@ def _app_with_records(tmp_path, monkeypatch, name="rec.yaml", strategy=None):
     p = tmp_path / name
     p.write_text(_json.dumps(cfg), encoding="utf-8")
     return TestClient(webapp.create_app(p))
+
+
+def test_broadcast_skips_ps3838_account(tmp_path, monkeypatch):
+    """批量下单不能把平博（PS3838）账号带进去，它只做行情源。"""
+    import json as _json
+    from fastapi.testclient import TestClient
+    from oddsarb.web import app as webapp
+
+    monkeypatch.setattr(webapp, "CRED_FILE", tmp_path / "creds.json")
+    rec = tmp_path / "bcast.jsonl"
+    cfg = {
+        "local": {"host": "127.0.0.1", "port": 0, "poll_sec": 30},
+        "sources": {"mode": "mock", "books": {}},
+        "betting": {
+            "enabled": True, "sandbox_port": 0,
+            "sandbox_base": "http://127.0.0.1:18080",
+            "record": True, "record_file": str(rec),
+            "max_workers": 2,
+            "accounts": [
+                {"name": "a1", "proxy": "http://127.0.0.2:19131",
+                 "token": "t1", "sandbox": True},
+                {"name": "pb", "proxy": "http://127.0.0.2:19132",
+                 "token": "t2", "sandbox": True,
+                 "login_url": "https://www.ps3838.com/"},
+            ],
+        },
+        "strategy": {}, "matching": {"threshold": 0.7}, "team_aliases": {},
+    }
+    p = tmp_path / "bcast.yaml"
+    p.write_text(_json.dumps(cfg), encoding="utf-8")
+    with TestClient(webapp.create_app(p)) as c:
+        r = c.post("/api/bet/broadcast", json={
+            "market_id": 777, "odds": 2.0, "amount": 50,
+            "true_prob": 0.55, "hedge_odds": 2.0})
+        assert r.status_code == 200, r.text
+        accounts = [row["account"] for row in
+                    c.get("/api/bet/records?limit=20").json()["items"]]
+        assert "a1" in accounts
+        assert "pb" not in accounts
 
 
 def test_bet_once_writes_record_and_api_reads_it(tmp_path, monkeypatch):
