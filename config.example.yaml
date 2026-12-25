@@ -7,8 +7,8 @@ local:
 
 sources:
   mode: live
-  # 目标机器没有本地 Clash/代理：抓取侧全部直连。
-  # 只有下注侧账号仍走 ~/.dsh/proxy_pool（泰国 IP 池）。
+  # 目标机器没有本地 Clash/代理：软庄直连；平博在部分机房 IP 直连会 403，
+  # 默认从代理池取一条出口（use_pool: true）。若你的机器直连可用，可改回 direct: true。
   fetch_proxy:
     enabled: false
     value: ""
@@ -37,7 +37,8 @@ sources:
       base_url: https://guest.api.arcadia.pinnacle.com
       origin: https://www.pinnacle.com
       proxy: ""
-      direct: true
+      direct: false
+      use_pool: true
       sport_id: 12
       device_uuid: arb-tool-0001
       timeout: 20

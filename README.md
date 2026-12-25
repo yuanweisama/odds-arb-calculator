@@ -4,7 +4,7 @@
 
 - 后端：Python 3.10+ / FastAPI / uvicorn / httpx
 - 前端：单页面板，WebSocket 实时推送
-- 默认配置：**抓取侧全部直连**；只有下注侧真实账号走 `~/.dsh/proxy_pool` 代理池
+- 默认配置：软庄抓取直连；平博与下注账号走 `~/.dsh/proxy_pool` 代理池（无本地 Clash 时平博直连常被 403）
 
 ## 下载
 
@@ -39,8 +39,9 @@ chmod 600 config.yaml
 `config.example.yaml` 已经按无本地代理的环境配好：
 
 - `sources.fetch_proxy.enabled: false`
-- `sources.books.soft` / `soft2` / `pinnacle` 都是 `direct: true`
-- 只有 `sources.proxy_pool` 保持开启，读取 `~/.dsh/proxy_pool` 给真实账号分配泰国出口
+- `sources.books.soft` / `soft2` 直连（`direct: true`）
+- `sources.books.pinnacle` 使用 `use_pool: true`，从代理池取一条出口（实测部分机房 IP 直连平博会 403；如果你的机器直连可用，可改成 `direct: true`、`use_pool: false`）
+- `sources.proxy_pool` 保持开启，读取 `~/.dsh/proxy_pool` 给平博和真实账号分配泰国出口
 - `betting.accounts` 默认是空列表；在面板里添加账号，或按模板注释填写
 - `betting.live_enabled` 默认 `false`，确认真实下注前请保持关闭
 
