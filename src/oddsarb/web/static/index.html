@@ -1765,7 +1765,8 @@ function renderLiveSwitch(){
     el.style.color = 'var(--dim)';
   } else if (on){
     const accs = ((j.auto_real && j.auto_real.accounts) || []).join('、') || '无';
-    el.textContent = `已开启 · 自动真实下注 ${accs} · 每日 ${Number(j.max_per_day) > 0 ? Number(j.max_per_day) + ' 笔' : '不限'}`;
+    const keep = j.persisted ? '重启后保持' : '重启后会关闭';
+    el.textContent = `已开启（${keep}）· 自动真实下注 ${accs} · 每日 ${Number(j.max_per_day) > 0 ? Number(j.max_per_day) + ' 笔' : '不限'}`;
     el.style.color = 'var(--err)';
   } else {
     el.textContent = '（默认关闭）';
@@ -1796,9 +1797,16 @@ async function toggleLive(){
   const want = $('live_sw').checked;
   if (!want){
     const j = await postBet('/api/bet/live', {on:false});
-    liveState = {...(liveState||{}), switch_on:false};
+    if (!j.ok){
+      $('live_sw').checked = true;
+      msg('bet_msg', '✗ ' + (j.msg || '关闭失败'), 'bad');
+      return;
+    }
+    liveState = {...(liveState||{}), switch_on:false, persisted:false};
     renderLiveSwitch();
-    msg('bet_msg', '✓ 已关闭真实模式', 'ok');
+    msg('bet_msg', j.saved === false
+      ? '✓ 已关闭真实模式（写入配置失败，重启可能恢复开启）'
+      : '✓ 已关闭真实模式', j.saved === false ? 'bad' : 'ok');
     return;
   }
   // 打开：config 允许 + 至少一个真实账号（后端检查）
@@ -1819,7 +1827,9 @@ async function toggleLive(){
     return;
   }
   await loadLive();
-  msg('bet_msg', '⚠ 真实模式已开启：自动/手动真实下注都会花真钱', 'bad');
+  msg('bet_msg', j.saved === false
+    ? '⚠ 真实模式已开启，但写入配置失败，重启后会关闭'
+    : '⚠ 真实模式已开启（重启后保持）：自动/手动真实下注都会花真钱', 'bad');
 }
 
 async function realBet(){

@@ -44,6 +44,7 @@ chmod 600 config.yaml
 - `sources.proxy_pool` 保持开启，读取 `~/.dsh/proxy_pool` 给平博和真实账号分配泰国出口
 - `betting.accounts` 默认是空列表；在面板里添加账号，或按模板注释填写
 - `betting.live_enabled` 默认 `false`，确认真实下注前请保持关闭
+- 面板勾选「真实模式」后会写入 `betting.live_switch_on`，重启时在 `live_enabled: true` 且有可用真实账号的情况下自动恢复；取消勾选后重启保持关闭。自动模拟下注开关同样保存在 config 中，重启保持
 
 凭证和 token 不放进仓库，放到仓库外 `~/.dsh/`（权限 600）：
 

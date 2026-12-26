@@ -99,6 +99,8 @@ betting:
   record_file: data/bet_records/bets.jsonl
   # 公开模板默认关闭真实下注；确认账号/上限后再改成 true。
   live_enabled: false
+  # 面板勾选「真实模式」后自动写入；重启时满足 live_enabled 且有真实账号会恢复
+  live_switch_on: false
   live_max_stake: 50
   live_max_bets_per_day: 20
   # 账号在面板里添加，或参考下面字段自行填写（不要提交含密码/token 的 config.yaml）：

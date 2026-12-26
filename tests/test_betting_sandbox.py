@@ -1441,6 +1441,68 @@ def test_live_toggle_needs_config(tmp_path, monkeypatch):
         assert c.post("/api/bet/live", json={"on": False}).json()["switch_on"] is False
 
 
+def test_live_switch_persists_across_restart(tmp_path, monkeypatch):
+    """面板勾选真实模式后写入 config，重启自动恢复；关闭后重启保持关闭。"""
+    import json as _json
+    import yaml
+    from fastapi.testclient import TestClient
+    from oddsarb.web import app as webapp
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(webapp, "CRED_FILE", tmp_path / "creds.json")
+    cfg = {
+        "local": {"host": "127.0.0.1", "port": 0, "poll_sec": 30},
+        "sources": {"mode": "mock", "books": {}},
+        "betting": {
+            "enabled": True, "sandbox_port": 0, "live_enabled": True,
+            "record": False, "record_file": str(tmp_path / "b.jsonl"),
+            "accounts": [{
+                "name": "golden", "token": "t0", "sandbox": False,
+                "enabled": True, "book": "soft2",
+                "api_url": "https://api.tf-api-rr3h.com",
+            }],
+        },
+        "strategy": {}, "matching": {"threshold": 0.7}, "team_aliases": {},
+    }
+    p = tmp_path / "live_persist.yaml"
+    p.write_text(_json.dumps(cfg), encoding="utf-8")
+
+    with TestClient(webapp.create_app(p)) as c:
+        assert c.get("/api/bet/live").json()["switch_on"] is False
+        r = c.post("/api/bet/live", json={"on": True})
+        assert r.status_code == 200, r.text
+        assert r.json()["saved"] is True
+    saved = yaml.safe_load(p.read_text(encoding="utf-8"))
+    assert saved["betting"]["live_switch_on"] is True
+
+    # 重启后恢复开启，自动真实下注账号也在
+    with TestClient(webapp.create_app(p)) as c:
+        lv = c.get("/api/bet/live").json()
+        assert lv["switch_on"] is True
+        assert lv["persisted"] is True
+        assert lv["auto_real"]["on"] is True
+        assert lv["auto_real"]["accounts"] == ["golden"]
+        r = c.post("/api/bet/live", json={"on": False})
+        assert r.status_code == 200, r.text
+        assert r.json()["saved"] is True
+    saved = yaml.safe_load(p.read_text(encoding="utf-8"))
+    assert saved["betting"]["live_switch_on"] is False
+
+    # 关闭后重启保持关闭
+    with TestClient(webapp.create_app(p)) as c:
+        assert c.get("/api/bet/live").json()["switch_on"] is False
+
+    # config 禁止真实下注时，即使配置里残留 live_switch_on 也不能恢复
+    cfg["betting"]["live_enabled"] = False
+    cfg["betting"]["live_switch_on"] = True
+    p2 = tmp_path / "live_blocked.yaml"
+    p2.write_text(_json.dumps(cfg), encoding="utf-8")
+    with TestClient(webapp.create_app(p2)) as c:
+        lv = c.get("/api/bet/live").json()
+        assert lv["switch_on"] is False
+        assert lv["config_enabled"] is False
+
+
 def test_real_bet_without_live_switch_is_rejected(tmp_path, monkeypatch):
     """/api/bet/once 带 live=true 但面板开关没开 → 400，且不落任何记录。"""
     import json as _json

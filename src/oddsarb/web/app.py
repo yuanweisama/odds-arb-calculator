@@ -669,8 +669,8 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
     # 已打过日志的待结算注单（避免每次刷新都重复打）
     seen_pending_tickets: set[str] = set()
 
-    # 真实下单的运行时开关：默认关，**重启就回到关**（防止上次开的忘关）。
-    # 面板上勾「真实模式」才能打开。
+    # 真实下单的运行时开关：默认关；面板勾选后把状态写入
+    # betting.live_switch_on，重启时满足安全条件会恢复。
     live_switch: dict[str, Any] = {"on": False, "at": 0.0, "by": ""}
 
     def _live_max_day() -> int:
@@ -698,6 +698,38 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
     def _has_ps3838_session(name: str) -> bool:
         from ..sources import ps3838 as _ps
         return bool(_ps.load_session(_ps.session_path(name)).get("headers"))
+
+    def _live_real_accounts() -> list[Any]:
+        """可参与真实下注的账号：启用、真实、非平博行情号。"""
+        ps_names = _ps3838_names()
+        return [a for a in (account_pool.all() if account_pool else [])
+                if a.enabled and not a.sandbox and a.name not in ps_names]
+
+    def _persist_live_switch(on: bool) -> bool:
+        bet_cfg["live_switch_on"] = bool(on)
+        try:
+            _strip_runtime_fields(cfg)
+            save_config(cfg, cfg_path)
+            return True
+        except Exception as e:
+            log.warning("保存真实模式开关失败: %s", e)
+            return False
+
+    def _restore_live_switch() -> None:
+        """重启后恢复面板勾选的真实模式（需 config 允许且有真实账号）。"""
+        if not bool(bet_cfg.get("live_switch_on", False)):
+            return
+        if not bool(bet_cfg.get("live_enabled", False)):
+            log.warning("上次真实模式为开启，但 config.yaml 的 live_enabled "
+                        "不是 true，保持关闭")
+            return
+        real = _live_real_accounts()
+        if not real:
+            log.warning("上次真实模式为开启，但没有可用的真实账号，保持关闭")
+            return
+        live_switch.update(on=True, at=time.time(), by="重启恢复")
+        log.warning("真实下注开关: 已恢复上次开启状态（账号=%s）",
+                    ",".join(a.name for a in real))
 
     def _auto_state() -> dict:
         recs = bet_recorder.orders(limit=2000)
@@ -1215,6 +1247,9 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
             # Connection refused。端口用配置里写的那个。
             for acc in (account_pool.all() if account_pool else []):
                 _ensure_hop(acc)
+
+    if sandbox_on and account_pool is not None:
+        _restore_live_switch()
 
     def _log_balance_error(name: str, msg: str) -> None:
         now = time.time()
@@ -2495,11 +2530,12 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
 
     @app.get("/api/bet/live")
     def bet_live_state() -> dict:
-        """真实下单开关状态。默认关，重启也回到关。"""
+        """真实下单开关状态（勾选状态会写入 config，重启后恢复）。"""
         return {
             "ok": True,
             "config_enabled": bool(bet_cfg.get("live_enabled", False)),
             "switch_on": bool(live_switch["on"]),
+            "persisted": bool(bet_cfg.get("live_switch_on", False)),
             "since": live_switch["at"],
             "max_stake": _live_max_stake(),
             "max_per_day": _live_max_day(),
@@ -2524,7 +2560,7 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
         config 的 live_enabled、至少一个真实账号。
 
         打开之后后台线程会自动用真实账号对满足策略的赛事真实下注；
-        关闭立即停止（重启后也默认关闭）。
+        关闭立即停止。开关状态写入 config，重启后按相同条件恢复。
         """
         nonlocal bet_pool, auto_live_pool, auto_live_fp
         want = bool(body.on)
@@ -2541,30 +2577,32 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
                 auto_live_pool = None
             auto_live_fp = ()
             app.state.bet_pool = None
-            log.info("真实下注开关: 关闭")
-            return JSONResponse({"ok": True, "switch_on": False})
+            saved = _persist_live_switch(False)
+            log.info("真实下注开关: 关闭（已写入配置=%s）", saved)
+            return JSONResponse({"ok": True, "switch_on": False,
+                                 "saved": saved})
         if not bool(bet_cfg.get("live_enabled", False)):
             log.warning("真实下注开关打开失败: config.yaml 的 live_enabled 不是 true")
             return JSONResponse(
                 {"ok": False, "msg": "config.yaml → betting.live_enabled 不是 true"},
                 status_code=400)
-        ps_names = _ps3838_names()
-        real = [a for a in (account_pool.all() if account_pool else [])
-                if not a.sandbox and a.enabled and a.name not in ps_names]
+        real = _live_real_accounts()
         if not real:
             log.warning("真实下注开关打开失败: 没有可用的真实账号")
             return JSONResponse(
                 {"ok": False, "msg": "没有可用的真实账号（都已停用或只用于行情）"},
                 status_code=400)
         live_switch.update(on=True, at=time.time(), by="面板")
-        log.warning("真实下注开关: 打开（账号=%s 单注上限=%.2f 每日上限=%d）",
+        saved = _persist_live_switch(True)
+        log.warning("真实下注开关: 打开（账号=%s 单注上限=%.2f 每日上限=%d 已写入配置=%s）",
                     ",".join(a.name for a in real), _live_max_stake(),
-                    _live_max_day())
+                    _live_max_day(), saved)
         if bet_pool is not None:
             bet_pool.close()
             bet_pool = None
         app.state.bet_pool = None
         return JSONResponse({"ok": True, "switch_on": True,
+                             "saved": saved,
                              "max_stake": _live_max_stake(),
                              "max_per_day": _live_max_day()})
 
