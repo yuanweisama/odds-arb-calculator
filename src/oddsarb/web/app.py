@@ -914,7 +914,8 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
                     auto_live_pool = BettingPool(
                         account_pool,
                         PoolConfig(
-                            max_workers=1,
+                            # 0 = 按本批账号数自动并发；同账号仍由 place_all 串行
+                            max_workers=0,
                             timeout=float(bet_cfg.get("timeout") or 10),
                             live_enabled=True,
                             live_max_stake=_live_max_stake(),
@@ -923,6 +924,9 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
                         recorder=bet_recorder)
                     auto_live_fp = fp
 
+                strat = engine.strategy
+                need_bal_guard = has_balance_limits(strat)
+                contexts: list[dict[str, Any]] = []
                 for acc in accounts:
                     if not live_switch["on"]:
                         break
@@ -936,21 +940,43 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
                                     if _opp_soft_book(o) == acc.book]
                     if not acc_opps:
                         continue
-                    acc_seen = seen_by_account.setdefault(acc.name, set())
-                    acc_recs = recs_by_acc.get(acc.name, [])
-                    strat = engine.strategy
-                    bal_for_guard = (_account_balance_value(acc)
-                                     if has_balance_limits(strat) else None)
+                    contexts.append({
+                        "acc": acc,
+                        "opps": acc_opps,
+                        "seen": seen_by_account.setdefault(acc.name, set()),
+                        "recs": recs_by_acc.get(acc.name, []),
+                    })
+                if not contexts:
+                    continue
+
+                # 先并发查一遍余额（需要余额门槛的策略在选单前就要用；
+                # 其余账号等选单后有 plan 再查，避免空转查余额）
+                balances: dict[str, dict] = {}
+                if need_bal_guard:
+                    balances.update(_query_balances_parallel(
+                        [c["acc"] for c in contexts]))
+
+                planned: list[dict[str, Any]] = []
+                for ctx in contexts:
+                    acc = ctx["acc"]
+                    bal_for_guard = None
+                    if need_bal_guard:
+                        b = balances.get(acc.name) or {}
+                        if b.get("ok") and b.get("balance") is not None:
+                            try:
+                                bal_for_guard = float(b.get("balance"))
+                            except (TypeError, ValueError):
+                                bal_for_guard = None
                     rej: list[dict] = []
                     plans = pick_auto_bets(
-                        acc_opps,
-                        records=acc_recs,
-                        seen=acc_seen,
+                        ctx["opps"],
+                        records=ctx["recs"],
+                        seen=ctx["seen"],
                         max_today=0,
                         today=today,
                         sandbox=False,
                         strategy=strat,
-                        all_records=acc_recs,
+                        all_records=ctx["recs"],
                         data_age=_snapshot_data_age(),
                         account_balance=bal_for_guard,
                         rejections=rej,
@@ -970,68 +996,150 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
                             rj.get("odds"),
                             float(rj.get("profit_pct") or 0.0))
                     for plan in plans:
-                        if not live_switch["on"]:
-                            break
-                        req = BetRequest(
-                            account=acc.name,
-                            market_id=plan.market_id,
-                            odds=plan.odds,
-                            amount=plan.amount,
-                            selection=plan.selection,
-                            hedge_odds=plan.hedge_odds,
-                            match=plan.match,
-                            market_label=plan.market_label,
-                            outcome_name=plan.outcome_name,
-                            event_id=plan.event_id,
-                            origin="auto_live",
-                        )
-                        # 先查真实余额：不足/查询失败时也记一条失败单，不静默跳过
-                        shortfall = ""
+                        planned.append({"acc": acc, "plan": plan,
+                                        "seen": ctx["seen"]})
+                if not planned:
+                    continue
+
+                # 每个账号每轮只查一次余额；多个账号并发查
+                missing_bal: list[Account] = []
+                missing_names: set[str] = set()
+                for item in planned:
+                    name = item["acc"].name
+                    if name in balances or name in missing_names:
+                        continue
+                    missing_names.add(name)
+                    missing_bal.append(item["acc"])
+                if missing_bal:
+                    balances.update(_query_balances_parallel(missing_bal))
+
+                req_meta: list[dict[str, Any]] = []
+                blocked_in_round: set[str] = set()
+                for item in planned:
+                    if not live_switch["on"]:
+                        break
+                    acc = item["acc"]
+                    plan = item["plan"]
+                    seen = item["seen"]
+                    if acc.name in blocked_in_round:
+                        continue
+                    req = BetRequest(
+                        account=acc.name,
+                        market_id=plan.market_id,
+                        odds=plan.odds,
+                        amount=plan.amount,
+                        selection=plan.selection,
+                        hedge_odds=plan.hedge_odds,
+                        match=plan.match,
+                        market_label=plan.market_label,
+                        outcome_name=plan.outcome_name,
+                        event_id=plan.event_id,
+                        origin="auto_live",
+                    )
+                    # 余额预检：不足/查询失败时也记一条失败单，不静默跳过
+                    shortfall = ""
+                    try:
+                        shortfall = _shortfall_from_balance(
+                            balances.get(acc.name) or {}, plan.amount)
+                    except Exception as e:
+                        shortfall = "余额查询异常：%s: %s" % (
+                            type(e).__name__, e)
+                    if shortfall:
+                        log.warning("真实自动下注跳过 %s: %s | %s | %s @ %.2f",
+                                    acc.name, shortfall, plan.match,
+                                    plan.outcome_name, plan.odds)
                         try:
-                            shortfall = _balance_shortfall(acc, plan.amount)
-                        except Exception as e:
-                            shortfall = "余额查询异常：%s: %s" % (
-                                type(e).__name__, e)
-                        if shortfall:
-                            log.warning("真实自动下注跳过 %s: %s | %s | %s @ %.2f",
-                                        acc.name, shortfall, plan.match,
-                                        plan.outcome_name, plan.odds)
-                            try:
-                                auto_live_pool.record_rejected(req, shortfall)
-                            except Exception:
-                                pass
-                            if _token_blocked(acc.name):
-                                # token 失效：不记 seen，刷新成功后同一机会还能再试
-                                break
-                            acc_seen.add(plan.key)
+                            auto_live_pool.record_rejected(req, shortfall)
+                        except Exception:
+                            pass
+                        if _token_blocked(acc.name):
+                            # token 失效：不记 seen，刷新成功后同一机会还能再试
+                            blocked_in_round.add(acc.name)
+                        else:
+                            seen.add(plan.key)
+                        continue
+                    req_meta.append({"acc": acc, "plan": plan,
+                                     "seen": seen, "req": req})
+                if not req_meta or not live_switch["on"]:
+                    continue
+
+                # 每日真实笔数上限：并发前先按剩余名额截断，避免多线程同时
+                # 读到同一个旧计数而超额。
+                limit = _live_max_day()
+                if limit > 0:
+                    today_real = 0
+                    for r in recs:
+                        if not r.get("parsed_ok"):
                             continue
-                        try:
-                            res = auto_live_pool.place(req)
-                            bet_id = res.parsed.bet_id if res.parsed else None
-                            if res.ok:
-                                log.info("真实自动下注 %s: %s | %s @ %.2f 注 %.2f 单号 %s",
-                                         acc.name, plan.match, plan.outcome_name,
-                                         plan.odds, plan.amount, bet_id)
-                            else:
-                                log.warning(
-                                    "真实自动下注失败 %s: %s | %s @ %.2f 注 %.2f | HTTP %s %s",
-                                    acc.name, plan.match, plan.outcome_name,
-                                    plan.odds, plan.amount, res.status,
-                                    (res.msg or "")[:200])
-                                if _is_token_failure(res.status, res.msg):
-                                    _mark_token_invalid(
-                                        acc.name,
-                                        "下注返回 401: %s" % (res.msg or "")[:100])
-                                    break
-                        except Exception as e:
-                            log.exception("真实自动下注异常 %s: %s",
-                                          acc.name, plan.match)
+                        if not str(r.get("time", "")).startswith(today):
+                            continue
+                        if (r.get("detail") or {}).get("sandbox") is False:
+                            today_real += 1
+                    remaining = max(0, limit - today_real)
+                    if len(req_meta) > remaining:
+                        overflow = req_meta[remaining:]
+                        req_meta = req_meta[:remaining]
+                        for m in overflow:
+                            log.warning(
+                                "真实自动下注跳过 %s: 今天真实下注已达 %d 笔上限",
+                                m["acc"].name, limit)
                             try:
                                 auto_live_pool.record_rejected(
-                                    req, "%s: %s" % (type(e).__name__, e))
+                                    m["req"],
+                                    "今天真实下注已达 %d 笔上限" % limit)
                             except Exception:
                                 pass
-                        acc_seen.add(plan.key)
+                            m["seen"].add(m["plan"].key)
+                    if not req_meta:
+                        continue
+
+                reqs = [m["req"] for m in req_meta]
+                pending_by_acc: dict[str, list[dict[str, Any]]] = {}
+                for m in req_meta:
+                    pending_by_acc.setdefault(m["acc"].name, []).append(m)
+
+                try:
+                    results = auto_live_pool.place_all(reqs)
+                except Exception as e:
+                    log.exception("真实自动下注批量异常")
+                    for m in req_meta:
+                        try:
+                            auto_live_pool.record_rejected(
+                                m["req"], "%s: %s" % (type(e).__name__, e))
+                        except Exception:
+                            pass
+                        if not _token_blocked(m["acc"].name):
+                            m["seen"].add(m["plan"].key)
+                    continue
+
+                # place_all 按账号分组并发；同一账号内结果顺序与提交一致
+                results_by_acc: dict[str, list[Any]] = {}
+                for res in results:
+                    results_by_acc.setdefault(res.account, []).append(res)
+                for acc_name, metas in pending_by_acc.items():
+                    res_list = results_by_acc.get(acc_name) or []
+                    for meta, res in zip(metas, res_list):
+                        acc = meta["acc"]
+                        plan = meta["plan"]
+                        seen = meta["seen"]
+                        bet_id = res.parsed.bet_id if res.parsed else None
+                        if res.ok:
+                            log.info("真实自动下注 %s: %s | %s @ %.2f 注 %.2f 单号 %s",
+                                     acc.name, plan.match, plan.outcome_name,
+                                     plan.odds, plan.amount, bet_id)
+                        else:
+                            log.warning(
+                                "真实自动下注失败 %s: %s | %s @ %.2f 注 %.2f | HTTP %s %s",
+                                acc.name, plan.match, plan.outcome_name,
+                                plan.odds, plan.amount, res.status,
+                                (res.msg or "")[:200])
+                            if _is_token_failure(res.status, res.msg):
+                                _mark_token_invalid(
+                                    acc.name,
+                                    "下注返回 401: %s" % (res.msg or "")[:100])
+                                # token 失效：不记 seen，刷新成功后同一机会还能再试
+                                continue
+                        seen.add(plan.key)
             except Exception:
                 log.exception("真实自动下注循环异常")
 
@@ -1128,17 +1236,8 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
             st.currency = data.get("currency") or ""
         return bal
 
-    def _balance_shortfall(acc: Account, amount: float) -> str:
-        """查真实/沙盒余额；余额不足或查询失败时返回提示文案，否则返回空串。
-
-        以前查询失败（含 401 token 失效）返回空串会被当成「余额未知可以
-        继续下注」，导致失效 token 仍被真实自动下注请求。现在失败一律拦截。
-        """
-        bal: dict = {}
-        try:
-            bal = _query_balance(acc)
-        except Exception as e:
-            bal = {"ok": False, "msg": "%s: %s" % (type(e).__name__, e)}
+    def _shortfall_from_balance(bal: dict, amount: float) -> str:
+        """根据已查到的余额判断是否不足/查询失败；返回空串表示可下注。"""
         if not bal.get("ok"):
             return "余额查询失败：%s" % (bal.get("msg") or "未知")
         have: float | None = None
@@ -1151,6 +1250,46 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
             return "余额不足：当前余额 %.2f %s，需要 %.2f" % (
                 have, str(bal.get("currency") or "").strip(), float(amount))
         return ""
+
+    def _balance_shortfall(acc: Account, amount: float) -> str:
+        """查真实/沙盒余额；余额不足或查询失败时返回提示文案，否则返回空串。
+
+        以前查询失败（含 401 token 失效）返回空串会被当成「余额未知可以
+        继续下注」，导致失效 token 仍被真实自动下注请求。现在失败一律拦截。
+        """
+        bal: dict = {}
+        try:
+            bal = _query_balance(acc)
+        except Exception as e:
+            bal = {"ok": False, "msg": "%s: %s" % (type(e).__name__, e)}
+        return _shortfall_from_balance(bal, amount)
+
+    def _query_balances_parallel(accounts: list[Account]) -> dict[str, dict]:
+        """并发查多个账号余额；每个账号仍各自独立 HTTP 请求。"""
+        if not accounts:
+            return {}
+        if len(accounts) == 1:
+            acc = accounts[0]
+            try:
+                return {acc.name: _query_balance(acc)}
+            except Exception as e:
+                return {acc.name: {"ok": False, "name": acc.name,
+                                   "msg": "%s: %s" % (type(e).__name__, e),
+                                   "balance": None}}
+        out: dict[str, dict] = {}
+        with ThreadPoolExecutor(max_workers=len(accounts),
+                                thread_name_prefix="balchk") as ex:
+            futs = {ex.submit(_query_balance, acc): acc for acc in accounts}
+            for fut, acc in futs.items():
+                try:
+                    out[acc.name] = fut.result()
+                except Exception as e:
+                    out[acc.name] = {
+                        "ok": False, "name": acc.name,
+                        "msg": "%s: %s" % (type(e).__name__, e),
+                        "balance": None,
+                    }
+        return out
 
     def _snapshot_data_age() -> float | None:
         """当前行情快照距今多少秒；还没拿到第一轮数据时返回 None（不拦）。"""
