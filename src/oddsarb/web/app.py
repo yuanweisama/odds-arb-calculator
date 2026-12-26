@@ -1276,22 +1276,42 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
         is_local = base.startswith(("http://127.", "http://localhost",
                                     "http://[::1]"))
         note = "沙盒" if (acc.sandbox or is_local) else "真实站点"
+        last_err: Exception | None = None
+        r = None
+        for attempt in range(2):
+            try:
+                with httpx.Client(base_url=base, proxy=acc.proxy or None,
+                                  timeout=15, trust_env=False) as c:
+                    r = c.get("/api/game-client/v8/wallet/",
+                              headers={"Authorization": "Token " + acc.token})
+                break
+            except (httpx.TimeoutException, httpx.TransportError) as e:
+                last_err = e
+                if attempt == 0:
+                    time.sleep(0.5)
+                    continue
+            except Exception as e:
+                last_err = e
+                break
+        if r is None:
+            assert last_err is not None
+            _log_balance_error(
+                acc.name, "%s: %s" % (type(last_err).__name__, last_err))
+            return {"ok": False, "name": acc.name,
+                    "msg": "%s: %s" % (type(last_err).__name__, last_err),
+                    "balance": None}
+        if r.status_code == 401:
+            _log_balance_error(acc.name, "token 失效（401）")
+            _mark_token_invalid(acc.name, "token 失效（401）")
+            return {"ok": False, "name": acc.name, "msg": "token 失效（401）",
+                    "balance": None}
+        if r.status_code != 200:
+            _log_balance_error(
+                acc.name, "HTTP %d: %s" % (r.status_code, r.text[:100]))
+            return {"ok": False, "name": acc.name,
+                    "msg": "HTTP %d: %s" % (r.status_code, r.text[:100]),
+                    "balance": None}
         try:
-            with httpx.Client(base_url=base, proxy=acc.proxy or None,
-                              timeout=10, trust_env=False) as c:
-                r = c.get("/api/game-client/v8/wallet/",
-                          headers={"Authorization": "Token " + acc.token})
-            if r.status_code == 401:
-                _log_balance_error(acc.name, "token 失效（401）")
-                _mark_token_invalid(acc.name, "token 失效（401）")
-                return {"ok": False, "name": acc.name, "msg": "token 失效（401）",
-                        "balance": None}
-            if r.status_code != 200:
-                _log_balance_error(
-                    acc.name, "HTTP %d: %s" % (r.status_code, r.text[:100]))
-                return {"ok": False, "name": acc.name,
-                        "msg": "HTTP %d: %s" % (r.status_code, r.text[:100]),
-                        "balance": None}
             data = r.json()
         except Exception as e:
             _log_balance_error(acc.name, "%s: %s" % (type(e).__name__, e))
