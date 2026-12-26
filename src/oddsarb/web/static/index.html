@@ -2026,9 +2026,11 @@ function closeRemoteView(){
   if (f) f.src = 'about:blank';
 }
 async function cancelHarvest(){
+  if (harvestTimer){ clearInterval(harvestTimer); harvestTimer = null; }
   try{ await fetch('/api/bet/harvest/cancel', {method:'POST'}); }catch(e){}
   closeRemoteView();
-  msg('bet_msg', '已取消抓取', '');
+  msg('bet_msg', '已取消抓取（自动重抓已暂停，可重新点抓 token）', '');
+  await loadBet();
 }
 
 // 轮询抓取进度，抓到就自动应用 + 查余额

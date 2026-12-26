@@ -267,6 +267,12 @@ class HarvestSession:
         self._account_name = ""
         self._session_saved = False
         self._remote: Any = None
+        self._auto = False
+        self._thread: threading.Thread | None = None
+        # 代次：force_reset / 新任务开始后，旧线程的 _set / finally 不能
+        # 覆盖新任务的状态（否则刚取消完点抓取又被旧线程写成 running=False）
+        self._gen = 0
+        self._tls = threading.local()
 
     # -------------------------------------------------- 状态
 
@@ -278,6 +284,7 @@ class HarvestSession:
                 "mode": self._mode,
                 "autofilled": self._autofilled,
                 "account": self._account_name,
+                "auto": self._auto,
                 "session_saved": self._session_saved,
                 "has_token": bool(self._token),
                 "token_len": len(self._token),
@@ -318,7 +325,10 @@ class HarvestSession:
                 log.exception("关闭远程浏览器失败")
 
     def _set(self, **kw) -> None:
+        mygen = getattr(self._tls, "gen", None)
         with self._lock:
+            if mygen is not None and mygen != self._gen:
+                return
             old_status = self._status
             for k, v in kw.items():
                 setattr(self, "_" + k, v)
@@ -342,7 +352,8 @@ class HarvestSession:
               username: str = "", password: str = "",
               auto_submit: bool = True,
               profile_dir: str | None = None,
-              account_name: str = "") -> dict[str, Any]:
+              account_name: str = "",
+              auto: bool = False) -> dict[str, Any]:
         with self._lock:
             if self._running:
                 return {"ok": False, "msg": "已经有一个抓取任务在跑"}
@@ -356,24 +367,45 @@ class HarvestSession:
             self._cancel.clear()
             self._autofilled = False
             self._account_name = str(account_name or "")
+            self._auto = bool(auto)
             self._session_saved = False
+            self._gen += 1
+            gen = self._gen
 
         t = threading.Thread(
             target=self._run,
             name="harvest",
             args=(url, chrome, timeout, proxy, username, password, auto_submit,
-                  profile_dir, self._account_name),
+                  profile_dir, self._account_name, gen),
             daemon=True,
         )
+        self._thread = t
         t.start()
         return {"ok": True, "autofill": bool(username)}
+
+    def _set_ctx(self, ctx: Any) -> None:
+        mygen = getattr(self._tls, "gen", None)
+        with self._lock:
+            if mygen is None or mygen == self._gen:
+                self._ctx = ctx
+
+    def _clear_ctx(self) -> None:
+        mygen = getattr(self._tls, "gen", None)
+        with self._lock:
+            if mygen is None or mygen == self._gen:
+                self._ctx = None
+
+    def _is_running(self) -> bool:
+        with self._lock:
+            return self._running
 
     # -------------------------------------------------- 主流程
 
     def _run(self, url: str, chrome: str | None, timeout: int,
              proxy: str | None, username: str, password: str,
              auto_submit: bool, profile_dir: str | None = None,
-             account_name: str = "") -> None:
+             account_name: str = "", gen: int = 0) -> None:
+        self._tls.gen = gen
         try:
             # 有账号密码（或已有浏览器登录态 profile）时，先无头自动登录
             # 并自动点进电竞抓 token；失败再退回可见浏览器，让用户手动处理
@@ -384,19 +416,27 @@ class HarvestSession:
                 if self._run_auto(url, chrome, proxy, username, password,
                                   profile_dir, timeout, account_name):
                     return
+                if self._cancel.is_set():
+                    self._set(status="已取消")
+                    return
             ok = self._run_playwright(url, chrome, timeout, proxy,
                                       username, password, auto_submit,
                                       profile_dir, account_name)
             # PS3838 靠 Cookie 会话，netlog 抓不到；失败就结束
-            if not ok and not pb:
+            if not ok and not pb and not self._cancel.is_set():
                 self._run_netlog(url, chrome, timeout, proxy)
         except Exception as e:
             log.exception("抓取异常: %s: %s", type(e).__name__, e)
             self._set(status="出错", error="%s: %s" % (type(e).__name__, e))
         finally:
-            self.stop_remote_view()
-            self._set(running=False)
-            self._started_at = 0.0
+            with self._lock:
+                mine = getattr(self._tls, "gen", None) == self._gen
+                if mine:
+                    self._running = False
+                    self._started_at = 0.0
+                    self._thread = None
+            if mine:
+                self.stop_remote_view()
 
     # -------------------------------------------------- 自动抓 token
 
@@ -456,6 +496,8 @@ class HarvestSession:
         """等某个元素出现后点击（站点 SPA 渲染有延迟）。"""
         t0 = time.time()
         while time.time() - t0 < max_wait:
+            if self._cancel.is_set():
+                return False
             if self._click_visible(page, selectors, last=last):
                 return True
             try:
@@ -463,6 +505,46 @@ class HarvestSession:
             except Exception:
                 return False
         return False
+
+    @staticmethod
+    def _page_is_blank(page: Any) -> bool:
+        """页面是否还是空白（没有任何可见文字/媒体/表单元素）。"""
+        js = """() => {
+          try {
+            const b = document.body;
+            if (!b) return true;
+            if ((b.innerText || '').trim().length > 0) return false;
+            return !b.querySelector('img,canvas,svg,video,iframe,input,button,a');
+          } catch (e) { return false; }
+        }"""
+        try:
+            return bool(page.evaluate(js))
+        except Exception:
+            return False
+
+    def _wait_page_ready(self, page: Any, wait: float = 5.0) -> None:
+        """Xvfb/远程浏览器首屏偶尔白屏，手动刷新即可恢复。
+
+        先等一会儿看是否渲染出内容；仍然空白就自动刷新一次，并等加载完成。
+        """
+        deadline = time.time() + wait
+        while time.time() < deadline:
+            if self._cancel.is_set():
+                return
+            if not self._page_is_blank(page):
+                return
+            try:
+                page.wait_for_timeout(400)
+            except Exception:
+                return
+        if self._cancel.is_set() or not self._page_is_blank(page):
+            return
+        log.info("页面首屏空白，自动刷新一次")
+        try:
+            page.reload(wait_until="domcontentloaded", timeout=60000)
+            page.wait_for_timeout(1500)
+        except Exception:
+            pass
 
     def _close_popups(self, page: Any) -> None:
         """关掉站点首页/体育页的促销弹窗。"""
@@ -507,6 +589,8 @@ class HarvestSession:
         # 登录框可能直接在页面上，也可能要点「登录」按钮才弹出
         idx = {"user": -1, "pass": -1}
         for _ in range(12):
+            if self._cancel.is_set():
+                return False
             try:
                 idx = page.evaluate(self._visible_inputs_js())
             except Exception:
@@ -518,6 +602,8 @@ class HarvestSession:
                 # 有些站点的登录弹层动画/加载要 2~3 秒；期间不要重复点
                 # 触发按钮（会点成收起弹层）。
                 for _ in range(10):
+                    if self._cancel.is_set():
+                        return False
                     try:
                         page.wait_for_timeout(500)
                         idx = page.evaluate(self._visible_inputs_js())
@@ -534,6 +620,8 @@ class HarvestSession:
                 except Exception:
                     pass
         if idx.get("user", -1) < 0 or idx.get("pass", -1) < 0:
+            return False
+        if self._cancel.is_set():
             return False
         try:
             inputs = page.locator('input')
@@ -552,6 +640,8 @@ class HarvestSession:
         # 等登录请求完成（登录弹层里的密码框消失）再继续导航
         deadline = time.time() + 8
         while time.time() < deadline:
+            if self._cancel.is_set():
+                return False
             try:
                 page.wait_for_timeout(500)
                 cur = page.evaluate(self._visible_inputs_js())
@@ -559,11 +649,13 @@ class HarvestSession:
                 break
             if cur.get("pass", -1) < 0:
                 break
+        if self._cancel.is_set():
+            return False
         try:
             page.wait_for_timeout(1200)
         except Exception:
             pass
-        return True
+        return not self._cancel.is_set()
 
     def _auto_navigate_for_token(self, page: Any, hit: dict[str, str],
                                  max_wait: float = 45.0) -> bool:
@@ -579,6 +671,8 @@ class HarvestSession:
         t0 = time.time()
         if hit.get("token"):
             return True
+        if self._cancel.is_set():
+            return False
         self._close_popups(page)
         # 1) 体育入口
         if not self._wait_click(page, (
@@ -586,6 +680,8 @@ class HarvestSession:
                 'button:has-text("運動")', 'a[href*="sport" i]',
                 'button:has-text("电竞")',
                 'button:has-text("อีสปอร์ต")'), max_wait=5):
+            if self._cancel.is_set():
+                return False
             try:
                 u = urlsplit(page.url or "")
                 base = "%s://%s" % (u.scheme, u.netloc)
@@ -593,6 +689,8 @@ class HarvestSession:
                 if "/member" in (u.path or ""):
                     candidates.insert(0, base + "/member#/games/sport")
                 for cand in candidates:
+                    if self._cancel.is_set():
+                        return False
                     page.goto(cand, wait_until="domcontentloaded", timeout=30000)
                     try:
                         page.wait_for_timeout(1500)
@@ -602,10 +700,14 @@ class HarvestSession:
                         break
             except Exception:
                 pass
+        if self._cancel.is_set():
+            return False
         try:
             page.wait_for_timeout(2500)
         except Exception:
             pass
+        if self._cancel.is_set():
+            return False
         self._close_popups(page)
 
         # TFE 供应商入口（包装元素可点；只点 img 在部分站不触发事件）
@@ -642,6 +744,8 @@ class HarvestSession:
         # 2) 有的站（ufa432）首页直接能点 TFE Sport；没有就先进 Goatsport
         clicked_tfe = self._wait_click(page, tfe_wrapper_selectors, max_wait=2)
         if not clicked_tfe:
+            if self._cancel.is_set():
+                return False
             if self._wait_click(page, (
                     'button.thumbnail-provider-wrapepr:has-text("Goatsport")',
                     'img[src*="goatsport" i]',
@@ -651,6 +755,8 @@ class HarvestSession:
                     page.wait_for_timeout(3500)
                 except Exception:
                     pass
+                if self._cancel.is_set():
+                    return False
                 self._close_popups(page)
             # 3) 进了 Goatsport 后出现 TFE / TF-Esport 供应商芯片
             clicked_tfe = self._wait_click(page, tfe_all_selectors, max_wait=8)
@@ -659,6 +765,8 @@ class HarvestSession:
                 page.wait_for_timeout(3000)
             except Exception:
                 pass
+            if self._cancel.is_set():
+                return False
             self._close_popups(page)
 
         # 4) 电竞游戏卡片（优先 TFE 专属卡片，避免误点成 Goatsport）
@@ -687,6 +795,8 @@ class HarvestSession:
         while time.time() - t0 < max_wait:
             if hit.get("token"):
                 return True
+            if self._cancel.is_set():
+                return False
             self._click_visible(page, (
                 'button:text-is("เข้าสู่")',
                 'button:has-text("เข้าสู่เกม")',
@@ -819,7 +929,7 @@ class HarvestSession:
                 kwargs: dict[str, Any] = {
                     "user_data_dir": user_data_dir,
                     "headless": True,
-                    "args": ["--no-sandbox"],
+                    "args": ["--no-sandbox", "--disable-dev-shm-usage"],
                     "viewport": {"width": 1440, "height": 900},
                 }
                 if proxy:
@@ -830,7 +940,7 @@ class HarvestSession:
                 if exe:
                     kwargs["executable_path"] = exe
                 ctx = p.chromium.launch_persistent_context(**kwargs)
-                self._ctx = ctx
+                self._set_ctx(ctx)
                 hit: dict[str, str] = {}
 
                 def on_request(req):
@@ -868,10 +978,17 @@ class HarvestSession:
                               timeout=60000)
                 except Exception:
                     pass
+                if self._cancel.is_set():
+                    try:
+                        ctx.close()
+                    except Exception:
+                        pass
+                    self._clear_ctx()
+                    return False
                 if _is_ps3838(url):
                     # PS3838：无头尝试登录；有 OTP/验证码时通常过不去，
                     # 失败后交给可见浏览器让用户完成。
-                    if username and password:
+                    if username and password and not self._cancel.is_set():
                         self._set(status="正在自动填写账号密码…")
                         self._do_login(page, username, password,
                                        auto_submit=True)
@@ -879,6 +996,8 @@ class HarvestSession:
                     ok = False
                     t0 = time.time()
                     while time.time() - t0 < min(max(10, timeout), 20):
+                        if self._cancel.is_set():
+                            break
                         hdrs = self._check_ps3838_auth(ctx, url, page)
                         if hdrs:
                             ok = self._save_ps3838_session(ctx, hdrs)
@@ -887,7 +1006,9 @@ class HarvestSession:
                             page.wait_for_timeout(1000)
                         except Exception:
                             break
-                    if ok:
+                    if self._cancel.is_set():
+                        ok = False
+                    elif ok:
                         self._set(status="已抓到平博登录会话")
                     else:
                         self._set(status="自动抓取未成功，改用可见浏览器…")
@@ -895,30 +1016,39 @@ class HarvestSession:
                         ctx.close()
                     except Exception:
                         pass
-                    self._ctx = None
+                    self._clear_ctx()
                     return ok
-                if not hit.get("token"):
-                    if username and password:
+                if not hit.get("token") and not self._cancel.is_set():
+                    if username and password and not self._cancel.is_set():
                         self._set(status="正在自动填写账号密码…")
                         self._do_login(page, username, password,
                                        auto_submit=True)
-                    self._set(status="正在自动打开电竞入口…")
-                    self._auto_navigate_for_token(page, hit,
-                                                  max_wait=min(max(30, timeout), 90))
-                ok = bool(hit.get("token"))
+                    if not self._cancel.is_set():
+                        self._set(status="正在自动打开电竞入口…")
+                        self._auto_navigate_for_token(
+                            page, hit, max_wait=min(max(30, timeout), 90))
+                ok = bool(hit.get("token")) and not self._cancel.is_set()
                 if ok:
                     self._set(token=hit["token"], host=hit.get("host", ""),
                               public_token=hit.get("public", ""),
                               status="已抓到 token")
-                else:
+                elif not self._cancel.is_set():
                     self._set(status="自动抓取未成功，改用可见浏览器…")
                 try:
                     ctx.close()
                 except Exception:
                     pass
-                self._ctx = None
+                self._clear_ctx()
                 return ok
         except Exception as e:
+            if self._cancel.is_set():
+                try:
+                    if self._ctx:
+                        self._ctx.close()
+                except Exception:
+                    pass
+                self._clear_ctx()
+                return False
             self._set(status="自动抓取出错，改用可见浏览器…",
                       error="%s: %s" % (type(e).__name__, e))
             try:
@@ -926,7 +1056,7 @@ class HarvestSession:
                     self._ctx.close()
             except Exception:
                 pass
-            self._ctx = None
+            self._clear_ctx()
             return False
 
     # -------------------------------------------------- 模式 A：Playwright
@@ -955,7 +1085,7 @@ class HarvestSession:
                 kwargs: dict[str, Any] = {
                     "user_data_dir": user_data_dir,
                     "headless": False,
-                    "args": ["--no-sandbox"],
+                    "args": ["--no-sandbox", "--disable-dev-shm-usage"],
                     "viewport": {"width": 1440, "height": 900},
                 }
                 # 服务器没有本地 DISPLAY：按需起 Xvfb + x11vnc + websockify，
@@ -973,6 +1103,9 @@ class HarvestSession:
                     env = os.environ.copy()
                     env["DISPLAY"] = remote.display
                     kwargs["env"] = env
+                    # Xvfb 下 GPU 合成偶尔导致首屏白屏（手动刷新才显示），
+                    # 关掉 GPU 合成改走软件渲染。
+                    kwargs["args"].append("--disable-gpu")
                     self._set(mode="remote", status="正在打开远程浏览器…")
                 if proxy:
                     pxy = _playwright_proxy(proxy)
@@ -985,7 +1118,7 @@ class HarvestSession:
                     kwargs["executable_path"] = exe
                 ctx = p.chromium.launch_persistent_context(**kwargs)
                 # 存起来，cancel() 时先关浏览器再退出循环，不然窗口会留在桌面上
-                self._ctx = ctx
+                self._set_ctx(ctx)
 
                 hit: dict[str, str] = {}
 
@@ -1035,22 +1168,27 @@ class HarvestSession:
                     page.goto(url, wait_until="domcontentloaded", timeout=60000)
                 except Exception:
                     pass
+                # 首屏白屏时自动刷新一次（Xvfb 下偶发，手动刷新即可恢复）
+                self._wait_page_ready(page)
 
                 pb = _is_ps3838(url)
                 authed = {"v": False}
-                if username:
+                if username and not self._cancel.is_set():
                     self._set(status="正在自动填表…")
                     filled = self._do_login(page, username, password,
                                             auto_submit=auto_submit)
-                    self._set(autofilled=filled,
-                              status=("已自动填好账号密码，请在浏览器里完成登录"
-                                      if pb and filled else
-                                      "已自动填好账号密码，正在尝试自动进入电竞…"
-                                      if filled else
-                                      "没找到登录框，请在浏览器里完成登录…"
-                                      if pb else
-                                      "没找到登录框，尝试用已有登录态自动抓取…"))
-                if pb:
+                    if not self._cancel.is_set():
+                        self._set(autofilled=filled,
+                                  status=("已自动填好账号密码，请在浏览器里完成登录"
+                                          if pb and filled else
+                                          "已自动填好账号密码，正在尝试自动进入电竞…"
+                                          if filled else
+                                          "没找到登录框，请在浏览器里完成登录…"
+                                          if pb else
+                                          "没找到登录框，尝试用已有登录态自动抓取…"))
+                if self._cancel.is_set():
+                    self._set(status="已取消")
+                elif pb:
                     # 已有登录态（profile 里留着 localStorage/cookie）也算成功
                     hdrs0 = self._check_ps3838_auth(ctx, url, page)
                     if hdrs0:
@@ -1059,9 +1197,12 @@ class HarvestSession:
                                       else "请在浏览器里完成登录（含验证码）…"))
                 else:
                     # 即使没密码，只要 profile 还有登录态也尝试自动点进电竞
-                    if not hit.get("token"):
+                    if not hit.get("token") and not self._cancel.is_set():
                         self._auto_navigate_for_token(page, hit, max_wait=25)
-                    self._set(status="请在浏览器里完成登录（含人机验证）…")
+                    if self._cancel.is_set():
+                        self._set(status="已取消")
+                    else:
+                        self._set(status="请在浏览器里完成登录（含人机验证）…")
 
                 t0 = time.time()
                 last_auth = time.time()
@@ -1101,7 +1242,9 @@ class HarvestSession:
                                 break
                     except Exception:
                         # 窗口被关 / CDP 断开都会抛异常 —— 当作窗口已关
-                        if pb:
+                        if self._cancel.is_set():
+                            self._set(status="已取消")
+                        elif pb:
                             if not authed["v"]:
                                 self._set(status="浏览器已关闭（没等到登录）")
                         elif not hit.get("token"):
@@ -1119,7 +1262,7 @@ class HarvestSession:
                     ctx.close()
                 except Exception:
                     pass
-                self._ctx = None
+                self._clear_ctx()
             return True
         finally:
             # profile 是固定目录，不删 —— 删了下次又得重新登录
@@ -1140,6 +1283,8 @@ class HarvestSession:
 
     def _run_netlog(self, url: str, chrome: str | None,
                     timeout: int, proxy: str | None) -> None:
+        if self._cancel.is_set():
+            return
         browser = chrome or find_browser()
         if not browser:
             self._set(status="没找到浏览器",
@@ -1201,7 +1346,9 @@ class HarvestSession:
                         proc.kill()
                     except Exception:
                         pass
-            self._proc = None
+            with self._lock:
+                if getattr(self._tls, "gen", None) == self._gen:
+                    self._proc = None
             shutil.rmtree(tmp, ignore_errors=True)
 
     # -------------------------------------------------- 其它
@@ -1209,14 +1356,27 @@ class HarvestSession:
     def force_reset(self) -> dict[str, Any]:
         """硬复位：用户关掉窗口/卡住时用，清掉 running 状态。"""
         self._cancel.set()
-        proc = self._proc
+        with self._lock:
+            self._gen += 1
+            self._running = False
+            self._started_at = 0.0
+            self._thread = None
+            ctx = self._ctx
+            self._ctx = None
+            proc = self._proc
+            self._proc = None
+        if ctx is not None:
+            try:
+                ctx.close()
+            except Exception:
+                pass
         if proc is not None:
             try:
                 proc.terminate()
             except Exception:
                 pass
         self.stop_remote_view()
-        self._set(running=False, status="已复位", started_at=0.0)
+        self._set(status="已复位")
         return {"ok": True}
 
     def cancel(self) -> dict[str, Any]:
@@ -1228,7 +1388,7 @@ class HarvestSession:
                 ctx.close()
             except Exception:
                 pass
-            self._ctx = None
+            self._clear_ctx()
         proc = self._proc
         if proc is not None:
             try:
@@ -1236,7 +1396,17 @@ class HarvestSession:
             except Exception:
                 pass
         self.stop_remote_view()
-        return {"ok": True}
+        # 等抓取线程真正退出：否则界面提示已取消，下一次抓取却还报 busy
+        t = self._thread
+        if t is not None and t is not threading.current_thread():
+            t.join(10.0)
+        if not self._is_running():
+            return {"ok": True, "stopped": True}
+        # 线程还卡在不可中断的调用里：强制复位；旧线程后续的状态写入
+        # 会被代次拦掉，不会覆盖下一次抓取
+        self.force_reset()
+        self._set(status="已取消")
+        return {"ok": True, "stopped": True}
 
     def take_token(self) -> tuple[str, str, str]:
         with self._lock:

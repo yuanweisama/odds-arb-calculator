@@ -474,10 +474,45 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
     _auto_queue: list[str] = []
     _auto_pending: set[str] = set()
     _auto_running: set[str] = set()
+    # 用户取消/手动抓取后暂停自动重抓一段时间，避免自动队列立刻抢走
+    # HarvestSession 单例、把用户手动点抓 token 顶成 busy
+    _auto_pause_until = 0.0
 
     def _token_auto_max_attempts() -> int:
         v = bet_cfg.get("token_auto_max_attempts")
         return 3 if v is None else max(1, int(v))
+
+    def _token_auto_pause_interval() -> int:
+        v = bet_cfg.get("token_auto_pause_sec")
+        return 600 if v is None else max(0, int(v))
+
+    def _pause_auto_refresh() -> None:
+        nonlocal _auto_pause_until
+        sec = _token_auto_pause_interval()
+        with _token_cv:
+            _auto_pause_until = max(_auto_pause_until, time.time() + sec)
+            _auto_queue.clear()
+            _auto_pending.clear()
+            _token_cv.notify_all()
+        if sec:
+            log.info("自动重抓已暂停 %d 秒（手动抓取优先）", sec)
+
+    def _token_auto_paused() -> bool:
+        with _token_cv:
+            return time.time() < _auto_pause_until
+
+    def _token_auto_canceled(name: str) -> None:
+        """用户手动取消自动重抓：不计失败次数，暂停结束后再允许自动重试。"""
+        now = time.time()
+        with _token_cv:
+            st = _token_runtime.get(name)
+            if st is None or st.get("state") == "ok":
+                return
+            st["state"] = "invalid"
+            st["msg"] = "已手动取消自动重抓，请手动点抓token"
+            st["checked_at"] = now
+            st["attempts"] = max(0, int(st.get("attempts") or 1) - 1)
+            st["next_try"] = now + _token_auto_pause_interval()
 
     def _token_check_interval() -> int:
         v = bet_cfg.get("token_check_sec")
@@ -536,23 +571,31 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
         log_msg = ""
         wake = False
         with _token_cv:
+            paused = now < _auto_pause_until
             st = _token_runtime.get(name)
             if st is None or st.get("state") == "ok":
                 st = {
-                    "state": "invalid", "msg": reason, "checked_at": now,
+                    "state": "invalid",
+                    "msg": reason + ("（自动重抓已暂停）" if paused else ""),
+                    "checked_at": now,
                     "since": now, "attempts": 0, "last_attempt": 0.0,
                     "next_try": 0.0,
                 }
                 _token_runtime[name] = st
-                log_msg = "token 失效 账号=%s: %s（将自动重抓）" % (name, reason)
+                log_msg = ("token 失效 账号=%s: %s（自动重抓已暂停，"
+                           "请手动点抓token）" % (name, reason)
+                           if paused else
+                           "token 失效 账号=%s: %s（将自动重抓）"
+                           % (name, reason))
             else:
                 # invalid / refreshing：不重复计一次失败；已经重抓失败过时
                 # 保留失败原因（含下次重试时间），别被后续 401 覆盖掉。
                 st["checked_at"] = now
                 if not int(st.get("attempts") or 0):
-                    st["msg"] = reason
+                    st["msg"] = reason + ("（自动重抓已暂停）" if paused else "")
             max_attempts = _token_auto_max_attempts()
-            if (st.get("state") == "invalid"
+            if (not paused
+                    and st.get("state") == "invalid"
                     and name not in _auto_pending
                     and name not in _auto_running
                     and int(st.get("attempts") or 0) < max_attempts
@@ -1571,12 +1614,16 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
                 return
             if time.time() < float(st.get("next_try") or 0.0):
                 return
+            if time.time() < _auto_pause_until:
+                return
         # HarvestSession 是单例：等当前任务（手动或别的账号）结束
         while not auto_stop.is_set():
+            if _token_auto_paused():
+                return
             if not SESSION.state().get("running"):
                 break
             auto_stop.wait(2.0)
-        if auto_stop.is_set():
+        if auto_stop.is_set() or _token_auto_paused():
             return
 
         # 如果刚才结束的是同一账号的手动抓取，给面板 3 秒应用 token 的宽限
@@ -1616,18 +1663,23 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
                 return
             if time.time() < float(st.get("next_try") or 0.0):
                 return
+            if time.time() < _auto_pause_until:
+                return
             st["state"] = "refreshing"
             st["attempts"] = int(st.get("attempts") or 0) + 1
             st["last_attempt"] = time.time()
             st["msg"] = "正在自动重抓 token…"
-        try:
-            r = SESSION.start(
-                url=params["url"], timeout=300,
-                proxy=params["proxy"] or None,
-                username=params["username"], password=params["password"],
-                profile_dir=params["profile_dir"], account_name=name)
-        except Exception as e:
-            r = {"ok": False, "msg": "%s: %s" % (type(e).__name__, e)}
+            # 与手动 harvest_start 共用 _token_cv：手动接口先暂停并检查
+            # 状态，避免自动队列在手动点击后抢走单例
+            try:
+                r = SESSION.start(
+                    url=params["url"], timeout=300,
+                    proxy=params["proxy"] or None,
+                    username=params["username"], password=params["password"],
+                    profile_dir=params["profile_dir"], account_name=name,
+                    auto=True)
+            except Exception as e:
+                r = {"ok": False, "msg": "%s: %s" % (type(e).__name__, e)}
         if not r.get("ok"):
             with _token_cv:
                 st = _token_runtime.get(name)
@@ -1658,6 +1710,9 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
                     st["msg"] = "服务停止，取消自动重抓"
             return
         s = SESSION.state()
+        if s.get("status") == "已取消":
+            _token_auto_canceled(name)
+            return
         if s.get("has_token"):
             token, host, pub = SESSION.take_token()
             if token:
@@ -1669,10 +1724,17 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
     def _auto_refresh_loop() -> None:
         while not auto_stop.is_set():
             with _token_cv:
-                while not _auto_queue and not auto_stop.is_set():
+                while not auto_stop.is_set():
+                    if time.time() < _auto_pause_until:
+                        _token_cv.wait(min(1.0, max(0.05, _auto_pause_until - time.time())))
+                        continue
+                    if _auto_queue:
+                        break
                     _token_cv.wait(1.0)
                 if auto_stop.is_set():
                     break
+                if time.time() < _auto_pause_until or not _auto_queue:
+                    continue
                 name = _auto_queue.pop(0)
                 _auto_pending.discard(name)
                 if name in _auto_running:
@@ -3302,6 +3364,22 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
         if _is_ps3838(target_url):
             # 平博登录要等验证码/OTP，给足时间，别在登录中途被超时复位
             timeout = max(timeout, 600)
+        # 手动抓取优先：先暂停并清空自动重抓队列；如果当前跑的是自动
+        # 重抓，取消它并等线程退出，再启动手动任务。手动任务仍保持单例。
+        _pause_auto_refresh()
+        st = SESSION.state()
+        if st.get("running"):
+            if st.get("auto"):
+                log.info("手动抓取优先，取消正在进行的自动重抓 账号=%s",
+                         st.get("account") or "-")
+                SESSION.cancel()
+                if SESSION.state().get("running"):
+                    SESSION.force_reset()
+            else:
+                msg = "已经有一个抓取任务在跑"
+                log.warning("抓取 token 启动失败 账号=%s: %s",
+                            acct_name or "-", msg)
+                return JSONResponse({"ok": False, "msg": msg}, status_code=400)
         r = SESSION.start(url=target_url,
                           chrome=body.chrome or None,
                           timeout=timeout,
@@ -3410,6 +3488,7 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
     @app.post("/api/bet/harvest/reset")
     def harvest_reset() -> dict:
         from ..betting.harvest import SESSION, kill_stray_browsers
+        _pause_auto_refresh()
         SESSION.take_token()          # 丢掉残留 token
         out = SESSION.force_reset()
         out["killed_browsers"] = kill_stray_browsers()
@@ -3419,8 +3498,12 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
     @app.post("/api/bet/harvest/cancel")
     def harvest_cancel() -> dict:
         from ..betting.harvest import SESSION
+        _pause_auto_refresh()
         log.info("抓取任务取消")
-        return SESSION.cancel()
+        out = SESSION.cancel()
+        if SESSION.state().get("running"):
+            SESSION.force_reset()
+        return out
 
     @app.post("/api/bet/harvest/apply")
     def harvest_apply(body: AccountDelIn) -> JSONResponse:

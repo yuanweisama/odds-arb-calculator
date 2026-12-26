@@ -123,6 +123,8 @@ betting:
   token_check_sec: 300
   # 单个失效 token 连续自动重抓次数上限；超过后等面板手动点「抓token」
   token_auto_max_attempts: 3
+  # 手动取消/手动抓取后暂停自动重抓的时长（秒），避免自动队列抢占抓取会话
+  token_auto_pause_sec: 600
 
 matching:
   threshold: 0.7
