@@ -923,7 +923,7 @@ class HarvestSession:
         user_data_dir = (str(Path(profile_dir).expanduser()) if profile_dir
                          else str(PROFILE_DIR / "profile"))
         Path(user_data_dir).mkdir(parents=True, exist_ok=True)
-        self._set(mode="playwright", status="正在自动登录并抓取 token…")
+        self._set(mode="playwright", status="第1步：无头浏览器自动抓取 token…")
         try:
             with sync_playwright() as p:
                 kwargs: dict[str, Any] = {
@@ -989,10 +989,10 @@ class HarvestSession:
                     # PS3838：无头尝试登录；有 OTP/验证码时通常过不去，
                     # 失败后交给可见浏览器让用户完成。
                     if username and password and not self._cancel.is_set():
-                        self._set(status="正在自动填写账号密码…")
+                        self._set(status="第1步：正在自动填写账号密码…")
                         self._do_login(page, username, password,
                                        auto_submit=True)
-                    self._set(status="正在检查平博登录状态…")
+                    self._set(status="第1步：正在检查平博登录状态…")
                     ok = False
                     t0 = time.time()
                     while time.time() - t0 < min(max(10, timeout), 20):
@@ -1009,9 +1009,9 @@ class HarvestSession:
                     if self._cancel.is_set():
                         ok = False
                     elif ok:
-                        self._set(status="已抓到平博登录会话")
+                        self._set(status="已抓到平博登录会话（第1步）")
                     else:
-                        self._set(status="自动抓取未成功，改用可见浏览器…")
+                        self._set(status="第1步未抓到，进入第2步：启动浏览器自动抓取…")
                     try:
                         ctx.close()
                     except Exception:
@@ -1020,20 +1020,20 @@ class HarvestSession:
                     return ok
                 if not hit.get("token") and not self._cancel.is_set():
                     if username and password and not self._cancel.is_set():
-                        self._set(status="正在自动填写账号密码…")
+                        self._set(status="第1步：正在自动填写账号密码…")
                         self._do_login(page, username, password,
                                        auto_submit=True)
                     if not self._cancel.is_set():
-                        self._set(status="正在自动打开电竞入口…")
+                        self._set(status="第1步：正在自动打开电竞入口…")
                         self._auto_navigate_for_token(
                             page, hit, max_wait=min(max(30, timeout), 90))
                 ok = bool(hit.get("token")) and not self._cancel.is_set()
                 if ok:
                     self._set(token=hit["token"], host=hit.get("host", ""),
                               public_token=hit.get("public", ""),
-                              status="已抓到 token")
+                              status="已抓到 token（第1步）")
                 elif not self._cancel.is_set():
-                    self._set(status="自动抓取未成功，改用可见浏览器…")
+                    self._set(status="第1步未抓到，进入第2步：启动浏览器自动抓取…")
                 try:
                     ctx.close()
                 except Exception:
@@ -1049,7 +1049,7 @@ class HarvestSession:
                     pass
                 self._clear_ctx()
                 return False
-            self._set(status="自动抓取出错，改用可见浏览器…",
+            self._set(status="第1步出错，进入第2步：启动浏览器自动抓取…",
                       error="%s: %s" % (type(e).__name__, e))
             try:
                 if self._ctx:
@@ -1078,7 +1078,7 @@ class HarvestSession:
         user_data_dir = (str(Path(profile_dir).expanduser()) if profile_dir
                          else str(PROFILE_DIR / "profile"))
         Path(user_data_dir).mkdir(parents=True, exist_ok=True)
-        self._set(mode="playwright", status="正在打开浏览器…")
+        self._set(mode="playwright", status="第2步：正在打开浏览器自动抓取…")
         remote: Any = None
         try:
             with sync_playwright() as p:
@@ -1106,7 +1106,8 @@ class HarvestSession:
                     # Xvfb 下 GPU 合成偶尔导致首屏白屏（手动刷新才显示），
                     # 关掉 GPU 合成改走软件渲染。
                     kwargs["args"].append("--disable-gpu")
-                    self._set(mode="remote", status="正在打开远程浏览器…")
+                    self._set(mode="remote",
+                              status="第2步：正在打开远程浏览器自动抓取…")
                 if proxy:
                     pxy = _playwright_proxy(proxy)
                     if pxy:
@@ -1174,18 +1175,18 @@ class HarvestSession:
                 pb = _is_ps3838(url)
                 authed = {"v": False}
                 if username and not self._cancel.is_set():
-                    self._set(status="正在自动填表…")
+                    self._set(status="第2步：正在自动填写账号密码…")
                     filled = self._do_login(page, username, password,
                                             auto_submit=auto_submit)
                     if not self._cancel.is_set():
                         self._set(autofilled=filled,
-                                  status=("已自动填好账号密码，请在浏览器里完成登录"
+                                  status=("第2步：已自动填好账号密码，正在检查登录状态…"
                                           if pb and filled else
-                                          "已自动填好账号密码，正在尝试自动进入电竞…"
+                                          "第2步：已自动填好账号密码，正在尝试自动进入电竞…"
                                           if filled else
-                                          "没找到登录框，请在浏览器里完成登录…"
-                                          if pb else
-                                          "没找到登录框，尝试用已有登录态自动抓取…"))
+                                          "第2步：没找到登录框，尝试用已有登录态自动抓取…"
+                                          if not pb else
+                                          "第2步：没找到登录框，准备转手动登录…"))
                 if self._cancel.is_set():
                     self._set(status="已取消")
                 elif pb:
@@ -1193,16 +1194,21 @@ class HarvestSession:
                     hdrs0 = self._check_ps3838_auth(ctx, url, page)
                     if hdrs0:
                         authed["v"] = self._save_ps3838_session(ctx, hdrs0)
-                    self._set(status=("已抓到平博登录会话" if authed["v"]
-                                      else "请在浏览器里完成登录（含验证码）…"))
+                    self._set(status=("已抓到平博登录会话（第2步）" if authed["v"]
+                                      else "第3步：请在远程浏览器里手动完成平博登录（含验证码）…"))
                 else:
-                    # 即使没密码，只要 profile 还有登录态也尝试自动点进电竞
+                    # 第2步：浏览器已打开，先自动点进电竞抓 token
                     if not hit.get("token") and not self._cancel.is_set():
-                        self._auto_navigate_for_token(page, hit, max_wait=25)
+                        self._auto_navigate_for_token(page, hit, max_wait=30)
                     if self._cancel.is_set():
                         self._set(status="已取消")
+                    elif hit.get("token"):
+                        self._set(token=hit["token"], host=hit.get("host", ""),
+                                  public_token=hit.get("public", ""),
+                                  status="已抓到 token（第2步）")
                     else:
-                        self._set(status="请在浏览器里完成登录（含人机验证）…")
+                        # 第3步：浏览器保留给用户远程手动完成登录/验证码
+                        self._set(status="第3步：请在远程浏览器里手动完成登录/人机验证…")
 
                 t0 = time.time()
                 last_auth = time.time()
