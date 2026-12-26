@@ -1092,6 +1092,13 @@ async function loadBet(){
     $('bet_sec').hidden = !j.enabled;
     if (!j.enabled) return;
     renderBet(j);
+    // 自动重抓 token 也可能打开远程浏览器；即使用户没点「抓token」，
+    // 全局轮询也要把 noVNC 画面同步到面板里。
+    try{
+      const hr = await fetch('/api/bet/harvest/state');
+      const hst = ((await hr.json()).state) || {};
+      syncRemoteView(hst);
+    }catch(e){}
   }catch(e){}
 }
 
@@ -1109,10 +1116,14 @@ function renderBet(j){
     const isPb = !!a.ps3838 || /ps3838/i.test(a.login_url || '')
       || ['pinnacle', 'ps3838'].includes(String(a.book || '').toLowerCase());
     const enabled = a.enabled !== false;
-    const ok = enabled && (isPb ? !!a.has_session
+    const tokState = a.token_status || '';
+    const tokenBad = !isPb && !a.sandbox
+      && (tokState === 'invalid' || tokState === 'refreshing');
+    const ok = enabled && !tokenBad && (isPb ? !!a.has_session
       : (a.has_token && (st.balance != null || a.sandbox)));
     const status = !enabled ? '已停用'
       : (isPb ? (a.has_session ? '平博行情' : '行情未登录')
+        : tokenBad ? (tokState === 'refreshing' ? '自动刷新token' : 'token失效')
         : (a.sandbox ? '沙盒' : (a.has_token ? '已登录' : '无token')));
     const bal = isPb ? '—' : (st.balance != null
       ? `${fmt(st.balance, 2)} ${st.currency || ''}`.trim() : '—');
@@ -1129,6 +1140,8 @@ function renderBet(j){
       a.username ? `<span class="kv">用户名 <b>${esc(a.username)}</b></span>` : '',
       a.saved_password ? `<span class="kv">密码 <b>${esc(a.saved_password)}</b></span>` : '',
       a.book ? `<span class="kv">归属 <b>${esc(a.book)}</b></span>` : '',
+      (!isPb && !a.sandbox && tokenBad)
+        ? `<span class="kv">token <b>${esc(a.token_msg || (tokState === 'refreshing' ? '自动刷新中…' : '失效，等待自动重抓'))}</b></span>` : '',
       a.note ? `<span class="kv">备注 <b>${esc(a.note)}</b></span>` : '',
     ].join('');
     const m = acctNote[a.name];
@@ -2071,7 +2084,7 @@ async function checkBalance(name){
     renderBet(st);
   } else {
     const hint = /401|失效|token/i.test(j.msg || '')
-      ? ' —— 点「抓」重新获取 token' : '';
+      ? ' —— 已自动触发重抓，也可点「抓token」手动重试' : '';
     acctNote[name] = {text: `✗ ${j.msg || '查询失败'}${hint}`, cls: 'bad'};
     msg('bet_msg', `✗ ${name}: ${j.msg || '查询失败'}${hint}`, 'bad');
     if (betState) renderBet(betState);

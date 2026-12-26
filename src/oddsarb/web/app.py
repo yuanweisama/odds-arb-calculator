@@ -464,6 +464,145 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
     _bal_err_log: dict[str, tuple[str, float]] = {}
     _bal_lock = threading.Lock()
 
+    # ---- token 健康状态 + 自动重抓队列 --------------------------------
+    # 真实账号的 token 可能几小时就失效。401 时标记 invalid 并排队自动
+    # 重抓（无头登录优先，失败自动落到远程浏览器）；另有一个定时检查
+    # 线程每 token_check_sec 秒验证一次，避免等到下注时才发现失效。
+    _token_lock = threading.RLock()
+    _token_cv = threading.Condition(_token_lock)
+    _token_runtime: dict[str, dict[str, Any]] = {}
+    _auto_queue: list[str] = []
+    _auto_pending: set[str] = set()
+    _auto_running: set[str] = set()
+
+    def _token_auto_max_attempts() -> int:
+        v = bet_cfg.get("token_auto_max_attempts")
+        return 3 if v is None else max(1, int(v))
+
+    def _token_check_interval() -> int:
+        v = bet_cfg.get("token_check_sec")
+        return 300 if v is None else max(30, int(v))
+
+    def _token_runtime_snapshot(name: str) -> dict[str, Any]:
+        with _token_lock:
+            st = _token_runtime.get(name)
+            return dict(st) if st else {}
+
+    def _token_status_for(name: str) -> str:
+        with _token_lock:
+            st = _token_runtime.get(name) or {}
+            return str(st.get("state") or "")
+
+    def _token_msg_for(name: str) -> str:
+        with _token_lock:
+            st = _token_runtime.get(name) or {}
+            return str(st.get("msg") or "")
+
+    def _token_blocked(name: str) -> bool:
+        with _token_lock:
+            st = _token_runtime.get(name) or {}
+            return st.get("state") in ("invalid", "refreshing")
+
+    def _mark_token_ok(name: str) -> None:
+        now = time.time()
+        recovered = False
+        with _token_cv:
+            prev = _token_runtime.get(name)
+            if prev and prev.get("state") != "ok":
+                recovered = True
+            _token_runtime[name] = {
+                "state": "ok", "msg": "", "checked_at": now,
+                "since": 0.0, "attempts": 0, "last_attempt": 0.0,
+                "next_try": 0.0,
+            }
+            # 已经恢复有效，队列里残留的同名任务不再需要
+            if name in _auto_pending:
+                _auto_pending.discard(name)
+                _auto_queue[:] = [x for x in _auto_queue if x != name]
+        if recovered:
+            log.info("token 已恢复有效 账号=%s", name)
+
+    def _mark_token_invalid(name: str, reason: str = "token 失效（401）") -> None:
+        """标记真实账号 token 失效，并在满足冷却/次数条件时排队重抓。"""
+        if account_pool is None:
+            return
+        try:
+            acc = account_pool.get(name)
+        except AccountPoolError:
+            return
+        if acc.sandbox or not acc.enabled or name in _ps3838_names():
+            return
+        now = time.time()
+        log_msg = ""
+        wake = False
+        with _token_cv:
+            st = _token_runtime.get(name)
+            if st is None or st.get("state") == "ok":
+                st = {
+                    "state": "invalid", "msg": reason, "checked_at": now,
+                    "since": now, "attempts": 0, "last_attempt": 0.0,
+                    "next_try": 0.0,
+                }
+                _token_runtime[name] = st
+                log_msg = "token 失效 账号=%s: %s（将自动重抓）" % (name, reason)
+            else:
+                # invalid / refreshing：不重复计一次失败；已经重抓失败过时
+                # 保留失败原因（含下次重试时间），别被后续 401 覆盖掉。
+                st["checked_at"] = now
+                if not int(st.get("attempts") or 0):
+                    st["msg"] = reason
+            max_attempts = _token_auto_max_attempts()
+            if (st.get("state") == "invalid"
+                    and name not in _auto_pending
+                    and name not in _auto_running
+                    and int(st.get("attempts") or 0) < max_attempts
+                    and now >= float(st.get("next_try") or 0.0)):
+                _auto_pending.add(name)
+                _auto_queue.append(name)
+                wake = True
+            if wake:
+                _token_cv.notify_all()
+        if log_msg:
+            log.warning(log_msg)
+
+    def _is_token_failure(status: Any, msg: Any) -> bool:
+        """站点响应是否明确表示 token 失效（401 / Invalid token）。"""
+        try:
+            if int(status or 0) == 401:
+                return True
+        except (TypeError, ValueError):
+            pass
+        low = str(msg or "").lower()
+        return any(k in low for k in (
+            "invalid token", "token 失效", "token expired",
+            "unauthorized", "invalid authorization"))
+
+    def _token_auto_failed(name: str, msg: str) -> None:
+        """一次自动重抓失败：记录冷却时间，连续失败到上限后等用户手动。"""
+        now = time.time()
+        delay = 0
+        attempts = 0
+        with _token_cv:
+            st = _token_runtime.get(name)
+            if st is None or st.get("state") == "ok":
+                return
+            st["state"] = "invalid"
+            st["msg"] = msg
+            st["checked_at"] = now
+            attempts = int(st.get("attempts") or 1)
+            max_attempts = _token_auto_max_attempts()
+            if attempts >= max_attempts:
+                st["next_try"] = 0.0
+            else:
+                delay = min(1800, 300 * (2 ** max(0, attempts - 1)))
+                st["next_try"] = now + delay
+        if delay:
+            log.warning("token 自动重抓失败 账号=%s: %s（%d 分钟后重试）",
+                        name, msg, max(1, delay // 60))
+        else:
+            log.warning("token 自动重抓失败 账号=%s: %s（已连续失败 %d 次，"
+                        "请手动点抓token）", name, msg, attempts)
+
     # 下单明细落盘：面板「下单记录」读的是这份 JSONL，重启不丢。
     # 路径可用 betting.record_file 覆盖；默认 data/bet_records/bets.jsonl。
     from ..betting.recorder import Recorder
@@ -613,6 +752,8 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
                 for acc in accounts:
                     if remaining == 0:
                         break
+                    if _token_blocked(acc.name):
+                        continue
                     acc_opps = opps
                     if acc.book:
                         acc_opps = [o for o in opps
@@ -671,13 +812,14 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
                             source_proxy=acc.proxy if not acc.sandbox else "",
                             origin="auto_sim",
                         )
-                        # 和真实自动下注保持一致：先查余额，已知不足时不发模拟请求，
-                        # 但也写一条「余额不足」失败记录到下单记录里。
+                        # 和真实自动下注保持一致：先查余额，不足/查询失败时不发模拟请求，
+                        # 但也写一条失败记录到下单记录里。
                         shortfall = ""
                         try:
                             shortfall = _balance_shortfall(acc, plan.amount)
-                        except Exception:
-                            shortfall = ""
+                        except Exception as e:
+                            shortfall = "余额查询异常：%s: %s" % (
+                                type(e).__name__, e)
                         if shortfall:
                             log.warning("自动模拟跳过 %s: %s | %s | %s @ %.2f",
                                         acc.name, shortfall, plan.match,
@@ -686,6 +828,8 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
                                 auto_pool.record_rejected(req, shortfall)
                             except Exception:
                                 pass
+                            if _token_blocked(acc.name):
+                                break
                             acc_seen.add(plan.key)
                             continue
                         try:
@@ -782,6 +926,10 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
                 for acc in accounts:
                     if not live_switch["on"]:
                         break
+                    # token 已失效 / 正在自动重抓：本轮完全跳过，避免拿着
+                    # 失效 token 反复发真实下单请求；刷新成功后下一轮重试。
+                    if _token_blocked(acc.name):
+                        continue
                     acc_opps = opps
                     if acc.book:
                         acc_opps = [o for o in opps
@@ -837,12 +985,13 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
                             event_id=plan.event_id,
                             origin="auto_live",
                         )
-                        # 先查真实余额：不足时也记一条失败单到下单记录，不静默跳过
+                        # 先查真实余额：不足/查询失败时也记一条失败单，不静默跳过
                         shortfall = ""
                         try:
                             shortfall = _balance_shortfall(acc, plan.amount)
-                        except Exception:
-                            shortfall = ""
+                        except Exception as e:
+                            shortfall = "余额查询异常：%s: %s" % (
+                                type(e).__name__, e)
                         if shortfall:
                             log.warning("真实自动下注跳过 %s: %s | %s | %s @ %.2f",
                                         acc.name, shortfall, plan.match,
@@ -851,6 +1000,9 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
                                 auto_live_pool.record_rejected(req, shortfall)
                             except Exception:
                                 pass
+                            if _token_blocked(acc.name):
+                                # token 失效：不记 seen，刷新成功后同一机会还能再试
+                                break
                             acc_seen.add(plan.key)
                             continue
                         try:
@@ -866,6 +1018,11 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
                                     acc.name, plan.match, plan.outcome_name,
                                     plan.odds, plan.amount, res.status,
                                     (res.msg or "")[:200])
+                                if _is_token_failure(res.status, res.msg):
+                                    _mark_token_invalid(
+                                        acc.name,
+                                        "下注返回 401: %s" % (res.msg or "")[:100])
+                                    break
                         except Exception as e:
                             log.exception("真实自动下注异常 %s: %s",
                                           acc.name, plan.match)
@@ -940,6 +1097,7 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
                           headers={"Authorization": "Token " + acc.token})
             if r.status_code == 401:
                 _log_balance_error(acc.name, "token 失效（401）")
+                _mark_token_invalid(acc.name, "token 失效（401）")
                 return {"ok": False, "name": acc.name, "msg": "token 失效（401）",
                         "balance": None}
             if r.status_code != 200:
@@ -955,6 +1113,8 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
                     "msg": "%s: %s" % (type(e).__name__, e), "balance": None}
         with _bal_lock:
             recovered = _bal_err_log.pop(acc.name, None) is not None
+        if not acc.sandbox and acc.name not in _ps3838_names():
+            _mark_token_ok(acc.name)
         if recovered:
             log.info("余额查询恢复 %s: %s %s", acc.name,
                      data.get("balance"), data.get("currency") or "")
@@ -969,14 +1129,20 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
         return bal
 
     def _balance_shortfall(acc: Account, amount: float) -> str:
-        """查真实/沙盒余额；已知余额不足时返回提示文案，否则返回空串。"""
+        """查真实/沙盒余额；余额不足或查询失败时返回提示文案，否则返回空串。
+
+        以前查询失败（含 401 token 失效）返回空串会被当成「余额未知可以
+        继续下注」，导致失效 token 仍被真实自动下注请求。现在失败一律拦截。
+        """
         bal: dict = {}
         try:
             bal = _query_balance(acc)
-        except Exception:
-            bal = {}
+        except Exception as e:
+            bal = {"ok": False, "msg": "%s: %s" % (type(e).__name__, e)}
+        if not bal.get("ok"):
+            return "余额查询失败：%s" % (bal.get("msg") or "未知")
         have: float | None = None
-        if bal.get("ok") and bal.get("balance") is not None:
+        if bal.get("balance") is not None:
             try:
                 have = float(bal.get("balance"))
             except (TypeError, ValueError):
@@ -1055,6 +1221,360 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
             elif acc.enabled:
                 log.warning("账号 %s 未配置 token 或 api_url，跳过余额查询", acc.name)
 
+    # ------------------------------------------------------------ token 定时检查 / 自动重抓
+
+    def _harvest_params(acct_name: str, url: str = "",
+                        proxy: str = "") -> dict[str, Any]:
+        """构造抓 token 参数：手动「抓token」和自动重抓共用同一套逻辑。"""
+        from ..sources.factory import fetch_proxy
+        login_url = ""
+        profile_dir = None
+        username = password = ""
+        if acct_name:
+            rows = bet_cfg.get("accounts") or []
+            row = next((r for r in rows
+                        if isinstance(r, dict) and r.get("name") == acct_name), None)
+            if row:
+                login_url = str(row.get("login_url") or "").strip()
+                if login_url:
+                    profile_dir = _harvest_profile_dir(acct_name)
+            # 保存过的账号密码用来自动填表（只在内存里传给抓取会话）
+            cred = _load_creds().get(acct_name) or {}
+            username = str(cred.get("username") or "")
+            password = str(cred.get("password") or "")
+        target_url = url or login_url or "https://doowhite-usa.com/"
+        pxy = proxy or fetch_proxy(cfg) or ""
+        # 抓取侧没配全局代理时，真实账号退回它自己的固定出口：
+        # 有些白标（如 theone2）会对机房 IP 做地区限制，直连抓不到 token。
+        if not pxy and acct_name and account_pool is not None:
+            try:
+                acc = account_pool.get(acct_name)
+                if acc is not None and not acc.sandbox and acc.proxy:
+                    pxy = acc.proxy
+            except Exception:
+                pass
+        return {
+            "url": target_url, "login_url": login_url,
+            "profile_dir": profile_dir,
+            "username": username, "password": password,
+            "proxy": pxy,
+        }
+
+    def _apply_harvest_token(name: str, token: str, host: str,
+                             public_token: str,
+                             *, mark_ok: bool = True) -> tuple[bool, dict[str, Any]]:
+        """把抓到的 token 写盘并更新账号；手动 apply 和自动重抓共用。
+
+        token 优先写 ~/.dsh 下的独立文件（600），不写进 config。
+        返回 (ok, payload)；失败时 payload 带 msg。
+        """
+        if account_pool is None:
+            return False, {"ok": False, "msg": "模拟下单未启用"}
+        name = (name or "").strip()
+        rows = bet_cfg.get("accounts") or []
+        row = next((r for r in rows
+                    if isinstance(r, dict) and r.get("name") == name), None)
+        if row is None:
+            return False, {"ok": False, "msg": "没有这个账号: %s" % name}
+        is_sandbox = bool(row.get("sandbox", True))
+        safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", name) or "account"
+        token_file = str(row.get("token_file") or "").strip()
+        if not token_file and not is_sandbox:
+            token_file = "~/.dsh/%s_token" % safe_name
+            row["token_file"] = token_file
+        if token_file:
+            try:
+                tf = Path(token_file).expanduser()
+                tf.parent.mkdir(parents=True, exist_ok=True)
+                tf.write_text(token, encoding="utf-8")
+                tf.chmod(0o600)
+                row["token"] = ""
+            except OSError:
+                row["token"] = token
+        else:
+            row["token"] = token
+        # public-token 抓到了就一起更新（同样优先写文件）
+        if public_token:
+            pt_file = str(row.get("public_token_file") or "").strip()
+            if not pt_file and not is_sandbox:
+                pt_file = "~/.dsh/%s_public_token" % safe_name
+                row["public_token_file"] = pt_file
+            if pt_file:
+                try:
+                    pf = Path(pt_file).expanduser()
+                    pf.parent.mkdir(parents=True, exist_ok=True)
+                    pf.write_text(public_token, encoding="utf-8")
+                    pf.chmod(0o600)
+                    row["public_token"] = ""
+                except OSError:
+                    row["public_token"] = public_token
+            else:
+                row["public_token"] = public_token
+        old = None
+        try:
+            old = account_pool.get(name)
+        except AccountPoolError:
+            pass
+
+        # 自动确认归属：刚抓到的 token host（api.tf-api-rr3h.com 等）能直接
+        # 匹配 sources.books 里的软庄域名（如 soft2 的 api-v4 / origin 域）。
+        inferred_book = _infer_account_book(cfg, row, host=host)
+        row_book = str(row.get("book") or "").strip()
+        if not row_book and inferred_book:
+            row_book = inferred_book
+        if not row_book and old and old.book:
+            row_book = old.book
+        if row_book:
+            row["book"] = row_book
+
+        # 新建真实账号历史默认 api_url=https://api.yvqi4n.com 并不一定对；
+        # 抓到真实 host 后，若当前还是这个默认值/空值就改成该软庄的稳定 API 域。
+        row_api = str(row.get("api_url") or "")
+        api_val = (old.api_url if old and old.api_url else row_api)
+        if host and (not api_val or api_val.rstrip("/") == LEGACY_DEFAULT_API_URL):
+            new_api = ""
+            spec = (((cfg.get("sources") or {}).get("books") or {})
+                    .get(row_book) or {})
+            vu = str(spec.get("api_v4_url") or "").strip()
+            if vu:
+                from urllib.parse import urlsplit
+                try:
+                    h = urlsplit(vu).hostname or ""
+                except Exception:
+                    h = ""
+                if h.startswith("api-v4."):
+                    h = "api." + h[len("api-v4."):]
+                elif h.startswith("gc."):
+                    h = "api." + h[len("gc."):]
+                if h:
+                    new_api = "https://" + h
+            if not new_api:
+                new_api = "https://" + host.split("/")[0]
+            row["api_url"] = new_api
+            api_val = new_api
+
+        new_pub = public_token or (old.public_token if old else
+                                   str(row.get("public_token") or ""))
+        acc = Account(
+            name=name, token=token,
+            proxy=old.proxy if old else row.get("proxy", ""),
+            api_url=api_val,
+            enabled=old.enabled if old else row.get("enabled", True),
+            note=old.note if old else row.get("note", ""),
+            username=old.username if old else row.get("username", ""),
+            password=old.password if old else "",
+            sandbox=old.sandbox if old else bool(row.get("sandbox", True)),
+            # book / public_token 必须保留：之前重建时丢了，
+            # soft2 的真实账号抓完 token 就变成没有归属、没有 public-token
+            book=row_book,
+            public_token=new_pub,
+            # 登录站也要保留，否则抓完 token 面板上的「网站」会变空
+            login_url=(old.login_url if old and old.login_url
+                       else str(row.get("login_url") or "")),
+        )
+        if old is None:
+            account_pool.add_account(acc)
+        else:
+            account_pool.replace_account(name, acc)
+        log.info("应用 token: 账号=%s host=%s len=%d", name, host, len(token))
+        app.state.account_pool = account_pool
+        if bet_pool is not None:
+            bet_pool.accounts = account_pool
+
+        try:
+            _strip_runtime_fields(cfg)
+            save_config(cfg, cfg_path)
+        except Exception:
+            pass
+        if mark_ok:
+            _mark_token_ok(name)
+        return True, {"ok": True, "account": name, "token_len": len(token),
+                      "host": host, "state": _bet_state()}
+
+    def _auto_refresh_apply(name: str, token: str, host: str,
+                            public_token: str) -> None:
+        ok, res = _apply_harvest_token(name, token, host, public_token,
+                                       mark_ok=False)
+        if not ok:
+            _token_auto_failed(name, "应用新 token 失败: %s"
+                               % (res.get("msg") or "未知"))
+            return
+        log.info("token 自动重抓成功 账号=%s，正在验证…", name)
+        acc = None
+        if account_pool is not None:
+            try:
+                acc = account_pool.get(name)
+            except AccountPoolError:
+                acc = None
+        if acc is None:
+            _token_auto_failed(name, "应用后找不到账号")
+            return
+        try:
+            bal = _query_balance(acc)
+        except Exception as e:
+            _token_auto_failed(name, "验证异常: %s: %s" % (type(e).__name__, e))
+            return
+        if bal.get("ok"):
+            # _query_balance 成功时已经 _mark_token_ok
+            log.info("token 自动刷新验证通过 账号=%s 余额=%s %s",
+                     name, bal.get("balance"), bal.get("currency") or "")
+            return
+        _token_auto_failed(name, "新 token 验证失败: %s"
+                           % (bal.get("msg") or "未知"))
+
+    def _auto_refresh_one(name: str) -> None:
+        from ..betting.harvest import SESSION
+        with _token_cv:
+            st = _token_runtime.get(name)
+            if not st or st.get("state") != "invalid":
+                return
+            if int(st.get("attempts") or 0) >= _token_auto_max_attempts():
+                return
+            if time.time() < float(st.get("next_try") or 0.0):
+                return
+        # HarvestSession 是单例：等当前任务（手动或别的账号）结束
+        while not auto_stop.is_set():
+            if not SESSION.state().get("running"):
+                break
+            auto_stop.wait(2.0)
+        if auto_stop.is_set():
+            return
+
+        # 如果刚才结束的是同一账号的手动抓取，给面板 3 秒应用 token 的宽限
+        s = SESSION.state()
+        if (s.get("has_token") and not s.get("running")
+                and str(s.get("account") or "") == name):
+            auto_stop.wait(3.0)
+            if _token_status_for(name) == "ok":
+                return
+            token, host, pub = SESSION.take_token()
+            if token:
+                _auto_refresh_apply(name, token, host, pub)
+                return
+
+        params = _harvest_params(name)
+        if not params["login_url"] and not (params["username"] and params["password"]):
+            _token_auto_failed(name, "缺少登录站和账号密码，无法自动重抓")
+            return
+        if account_pool is None:
+            return
+        try:
+            acc_now = account_pool.get(name)
+        except AccountPoolError:
+            return
+        if acc_now.sandbox or not acc_now.enabled or name in _ps3838_names():
+            return
+        row = next((r for r in (bet_cfg.get("accounts") or [])
+                    if isinstance(r, dict) and r.get("name") == name), None)
+        if row is None:
+            return
+
+        with _token_cv:
+            st = _token_runtime.get(name)
+            if not st or st.get("state") != "invalid":
+                return
+            if int(st.get("attempts") or 0) >= _token_auto_max_attempts():
+                return
+            if time.time() < float(st.get("next_try") or 0.0):
+                return
+            st["state"] = "refreshing"
+            st["attempts"] = int(st.get("attempts") or 0) + 1
+            st["last_attempt"] = time.time()
+            st["msg"] = "正在自动重抓 token…"
+        try:
+            r = SESSION.start(
+                url=params["url"], timeout=300,
+                proxy=params["proxy"] or None,
+                username=params["username"], password=params["password"],
+                profile_dir=params["profile_dir"], account_name=name)
+        except Exception as e:
+            r = {"ok": False, "msg": "%s: %s" % (type(e).__name__, e)}
+        if not r.get("ok"):
+            with _token_cv:
+                st = _token_runtime.get(name)
+                if st and st.get("state") == "refreshing":
+                    st["state"] = "invalid"
+                    st["attempts"] = max(0, int(st.get("attempts") or 1) - 1)
+                    st["next_try"] = time.time() + 30
+                    st["msg"] = "抓取启动失败: %s" % (r.get("msg") or "未知")
+            log.warning("token 自动重抓启动失败 账号=%s: %s",
+                        name, r.get("msg"))
+            return
+        log.info("token 自动重抓开始 账号=%s url=%s", name, params["url"])
+
+        while not auto_stop.is_set():
+            if not SESSION.state().get("running"):
+                break
+            auto_stop.wait(1.0)
+        if auto_stop.is_set():
+            try:
+                SESSION.cancel()
+            except Exception:
+                pass
+            with _token_cv:
+                st = _token_runtime.get(name)
+                if st and st.get("state") == "refreshing":
+                    st["state"] = "invalid"
+                    st["next_try"] = time.time() + 60
+                    st["msg"] = "服务停止，取消自动重抓"
+            return
+        s = SESSION.state()
+        if s.get("has_token"):
+            token, host, pub = SESSION.take_token()
+            if token:
+                _auto_refresh_apply(name, token, host, pub)
+                return
+        _token_auto_failed(name, "抓取失败: %s"
+                           % (s.get("status") or s.get("error") or "未知"))
+
+    def _auto_refresh_loop() -> None:
+        while not auto_stop.is_set():
+            with _token_cv:
+                while not _auto_queue and not auto_stop.is_set():
+                    _token_cv.wait(1.0)
+                if auto_stop.is_set():
+                    break
+                name = _auto_queue.pop(0)
+                _auto_pending.discard(name)
+                if name in _auto_running:
+                    continue
+                _auto_running.add(name)
+            try:
+                _auto_refresh_one(name)
+            except Exception:
+                log.exception("token 自动刷新异常 账号=%s", name)
+                _token_auto_failed(name, "自动刷新内部异常")
+            finally:
+                with _token_cv:
+                    _auto_running.discard(name)
+
+    def _check_tokens_once() -> int:
+        """检查所有启用真实账号的 token；401 会触发自动重抓。"""
+        if account_pool is None:
+            return 0
+        ps_names = _ps3838_names()
+        checked = 0
+        for acc in account_pool.all():
+            if (not acc.enabled or acc.sandbox or acc.name in ps_names
+                    or not acc.token or not acc.api_url):
+                continue
+            checked += 1
+            try:
+                bal = _query_balance(acc)
+                if bal.get("ok"):
+                    _mark_token_ok(acc.name)
+            except Exception:
+                log.exception("token 定时检查异常 %s", acc.name)
+        return checked
+
+    def _token_check_loop() -> None:
+        interval = _token_check_interval()
+        while not auto_stop.wait(interval):
+            try:
+                _check_tokens_once()
+            except Exception:
+                log.exception("token 定时检查异常")
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         engine.start(asyncio.get_running_loop())
@@ -1084,6 +1604,13 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
                 _revalidate_pool_bindings()
             except Exception:
                 log.exception("启动出口池校验异常")
+        if sandbox_on:
+            # 先起 token 重抓队列，再起启动余额刷新 —— 刷新遇到 401 时
+            # 会直接入队，不会丢。
+            threading.Thread(target=_auto_refresh_loop,
+                             name="token-refresh", daemon=True).start()
+            threading.Thread(target=_token_check_loop,
+                             name="token-check", daemon=True).start()
         threading.Thread(target=_refresh_balances_on_startup,
                          name="balance-init", daemon=True).start()
         if sandbox_on:
@@ -1096,6 +1623,8 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
         finally:
             log.info("服务停止")
             auto_stop.set()
+            with _token_cv:
+                _token_cv.notify_all()
             engine.stop()
             if bet_pool is not None:
                 bet_pool.close()
@@ -1121,6 +1650,10 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
     app.state.sandbox_on = sandbox_on
     app.state.sandbox_port = sandbox_port
     app.state.bet_pool = bet_pool
+    # 给测试/诊断脚本用：立即检查一次 token、查看余额预检结果
+    app.state.token_check_once = _check_tokens_once
+    app.state.token_runtime = _token_runtime_snapshot
+    app.state.balance_shortfall = _balance_shortfall
 
     # ------------------------------------------------------------ 页面
 
@@ -1661,6 +2194,8 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
                  "ps3838": a.name in _ps3838_names(),
                  "has_session": (_has_ps3838_session(a.name)
                                  if a.name in _ps3838_names() else False),
+                 "token_status": _token_status_for(a.name),
+                 "token_msg": _token_msg_for(a.name),
                  "stats": (account_pool.stats(a.name).to_dict()
                            if account_pool else {})}
                 for a in (account_pool.all() if account_pool else [])
@@ -2070,6 +2605,9 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
                         "（真实）" if body.live else "", acct, body.match,
                         body.outcome_name or body.selection, body.odds,
                         body.amount, r.status, (r.msg or "")[:200])
+            if _is_token_failure(r.status, r.msg):
+                _mark_token_invalid(acct, "手动下单返回 401: %s"
+                                    % (r.msg or "")[:100])
         return JSONResponse({"ok": True, "result": row, "state": _bet_state()})
 
     @app.post("/api/bet/broadcast")
@@ -2140,6 +2678,9 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
                 log.warning("批量下单失败 %s/%s: HTTP %s %s",
                             r.account, body.match or body.market_id,
                             r.status, (r.msg or "")[:200])
+                if _is_token_failure(r.status, r.msg):
+                    _mark_token_invalid(r.account, "批量下单返回 401: %s"
+                                        % (r.msg or "")[:100])
 
         for r in results:
             bet_log.append({
@@ -2613,59 +3154,31 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
         **不接收账号密码** —— 登录由用户在浏览器窗口里自己完成，
         包括过人机验证。本接口只负责把 netlog 里的 token 捞出来。
         """
-        from ..betting.harvest import SESSION
-        # 抓 token 属于「抓取侧」动作 → 默认走 fetch_proxy（clash）；
-        # 只有在请求里显式给了 proxy 时才用它自己的。
-        from ..sources.factory import fetch_proxy
+        from ..betting.harvest import SESSION, _is_ps3838
         body = body or HarvestIn()
         acct_name = (body.account or "").strip()
-        login_url = ""
-        profile_dir = None
-        username = password = ""
-        if acct_name:
-            rows = bet_cfg.get("accounts") or []
-            row = next((r for r in rows
-                        if isinstance(r, dict) and r.get("name") == acct_name), None)
-            if row:
-                login_url = str(row.get("login_url") or "").strip()
-                if login_url:
-                    profile_dir = _harvest_profile_dir(acct_name)
-            # 保存过的账号密码用来自动填表（只在内存里传给抓取会话）
-            cred = _load_creds().get(acct_name) or {}
-            username = str(cred.get("username") or "")
-            password = str(cred.get("password") or "")
-        from ..betting.harvest import _is_ps3838
-        target_url = body.url or login_url or "https://doowhite-usa.com/"
+        params = _harvest_params(acct_name, url=body.url, proxy=body.proxy)
+        target_url = params["url"]
         timeout = max(30, int(body.timeout))
         if _is_ps3838(target_url):
             # 平博登录要等验证码/OTP，给足时间，别在登录中途被超时复位
             timeout = max(timeout, 600)
-        proxy = body.proxy or fetch_proxy(cfg) or ""
-        # 抓取侧没配全局代理时，真实账号退回它自己的固定出口：
-        # 有些白标（如 theone2）会对机房 IP 做地区限制，直连抓不到 token。
-        if not proxy and acct_name and account_pool is not None:
-            try:
-                acc = account_pool.get(acct_name)
-                if acc is not None and not acc.sandbox and acc.proxy:
-                    proxy = acc.proxy
-            except Exception:
-                pass
         r = SESSION.start(url=target_url,
                           chrome=body.chrome or None,
                           timeout=timeout,
-                          proxy=proxy or None,
-                          username=username, password=password,
-                          profile_dir=profile_dir,
+                          proxy=params["proxy"] or None,
+                          username=params["username"],
+                          password=params["password"],
+                          profile_dir=params["profile_dir"],
                           account_name=acct_name)
         if not r.get("ok"):
             log.warning("抓取 token 启动失败 账号=%s: %s",
                         acct_name or "-", r.get("msg"))
             return JSONResponse({"ok": False, "msg": r.get("msg")}, status_code=400)
         log.info("抓取 token 开始 账号=%s url=%s",
-                 acct_name or "-",
-                 body.url or login_url or "https://doowhite-usa.com/")
+                 acct_name or "-", target_url)
         return JSONResponse({"ok": True, "browser": r.get("browser"),
-                             "url": body.url or login_url or "https://doowhite-usa.com/",
+                             "url": target_url,
                              "state": SESSION.state()})
 
     @app.websocket("/api/bet/harvest/ws/{token}")
@@ -2789,127 +3302,11 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
             return JSONResponse({"ok": False, "msg": "还没抓到 token"}, status_code=400)
 
         name = (body.name or "").strip()
-        rows = bet_cfg.get("accounts") or []
-        row = next((r for r in rows if isinstance(r, dict) and r.get("name") == name), None)
-        if row is None:
-            return JSONResponse({"ok": False, "msg": "没有这个账号: %s" % name},
-                                status_code=400)
-        # token 优先写 ~/.dsh 下的独立文件（600），不写进 config。
-        # 真实账号没配 token_file 时自动补一个默认文件路径并记进 row，
-        # 这样重启后 load_accounts 还能从文件读回来 —— 以前没配 token_file
-        # 的账号（golden456）抓完只在内存里，重启就丢，只能反复重抓。
-        is_sandbox = bool(row.get("sandbox", True))
-        safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", name) or "account"
-        token_file = str(row.get("token_file") or "").strip()
-        if not token_file and not is_sandbox:
-            token_file = "~/.dsh/%s_token" % safe_name
-            row["token_file"] = token_file
-        if token_file:
-            try:
-                tf = Path(token_file).expanduser()
-                tf.parent.mkdir(parents=True, exist_ok=True)
-                tf.write_text(token, encoding="utf-8")
-                tf.chmod(0o600)
-                row["token"] = ""
-            except OSError:
-                row["token"] = token
-        else:
-            row["token"] = token
-        # public-token 抓到了就一起更新（同样优先写文件）
-        if public_token:
-            pt_file = str(row.get("public_token_file") or "").strip()
-            if not pt_file and not is_sandbox:
-                pt_file = "~/.dsh/%s_public_token" % safe_name
-                row["public_token_file"] = pt_file
-            if pt_file:
-                try:
-                    pf = Path(pt_file).expanduser()
-                    pf.parent.mkdir(parents=True, exist_ok=True)
-                    pf.write_text(public_token, encoding="utf-8")
-                    pf.chmod(0o600)
-                    row["public_token"] = ""
-                except OSError:
-                    row["public_token"] = public_token
-            else:
-                row["public_token"] = public_token
-        old = None
-        try:
-            old = account_pool.get(name)
-        except AccountPoolError:
-            pass
-
-        # 自动确认归属：刚抓到的 token host（api.tf-api-rr3h.com 等）能直接
-        # 匹配 sources.books 里的软庄域名（如 soft2 的 api-v4 / origin 域）。
-        inferred_book = _infer_account_book(cfg, row, host=host)
-        row_book = str(row.get("book") or "").strip()
-        if not row_book and inferred_book:
-            row_book = inferred_book
-        if not row_book and old and old.book:
-            row_book = old.book
-        if row_book:
-            row["book"] = row_book
-
-        # 新建真实账号历史默认 api_url=https://api.yvqi4n.com 并不一定对；
-        # 抓到真实 host 后，若当前还是这个默认值/空值就改成该软庄的稳定 API 域。
-        row_api = str(row.get("api_url") or "")
-        api_val = (old.api_url if old and old.api_url else row_api)
-        if host and (not api_val or api_val.rstrip("/") == LEGACY_DEFAULT_API_URL):
-            new_api = ""
-            spec = (((cfg.get("sources") or {}).get("books") or {})
-                    .get(row_book) or {})
-            vu = str(spec.get("api_v4_url") or "").strip()
-            if vu:
-                from urllib.parse import urlsplit
-                try:
-                    h = urlsplit(vu).hostname or ""
-                except Exception:
-                    h = ""
-                if h.startswith("api-v4."):
-                    h = "api." + h[len("api-v4."):]
-                elif h.startswith("gc."):
-                    h = "api." + h[len("gc."):]
-                if h:
-                    new_api = "https://" + h
-            if not new_api:
-                new_api = "https://" + host.split("/")[0]
-            row["api_url"] = new_api
-            api_val = new_api
-
-        new_pub = public_token or (old.public_token if old else
-                                   str(row.get("public_token") or ""))
-        acc = Account(
-            name=name, token=token,
-            proxy=old.proxy if old else row.get("proxy", ""),
-            api_url=api_val,
-            enabled=old.enabled if old else row.get("enabled", True),
-            note=old.note if old else row.get("note", ""),
-            username=old.username if old else row.get("username", ""),
-            password=old.password if old else "",
-            sandbox=old.sandbox if old else bool(row.get("sandbox", True)),
-            # book / public_token 必须保留：之前重建时丢了，
-            # soft2 的真实账号抓完 token 就变成没有归属、没有 public-token
-            book=row_book,
-            public_token=new_pub,
-            # 登录站也要保留，否则抓完 token 面板上的「网站」会变空
-            login_url=(old.login_url if old and old.login_url
-                       else str(row.get("login_url") or "")),
-        )
-        if old is None:
-            account_pool.add_account(acc)
-        else:
-            account_pool.replace_account(name, acc)
-        log.info("应用 token: 账号=%s host=%s len=%d", name, host, len(token))
-        app.state.account_pool = account_pool
-        if bet_pool is not None:
-            bet_pool.accounts = account_pool
-
-        try:
-            _strip_runtime_fields(cfg)
-            save_config(cfg, cfg_path)
-        except Exception:
-            pass
-        return JSONResponse({"ok": True, "account": name, "token_len": len(token),
-                             "host": host, "state": _bet_state()})
+        ok, res = _apply_harvest_token(name, token, host, public_token,
+                                       mark_ok=True)
+        if not ok:
+            return JSONResponse(res, status_code=400)
+        return JSONResponse(res)
 
     @app.post("/api/bet/balance")
     def bet_balance(body: AccountDelIn) -> JSONResponse:

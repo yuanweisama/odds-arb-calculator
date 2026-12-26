@@ -119,6 +119,10 @@ betting:
   auto_sim_enabled: true
   auto_sim_max_bets_per_day: 0
   sandbox_port: 18080
+  # token 定时检查间隔（秒）；查余额/自动下注遇到 401 会立即触发自动重抓
+  token_check_sec: 300
+  # 单个失效 token 连续自动重抓次数上限；超过后等面板手动点「抓token」
+  token_auto_max_attempts: 3
 
 matching:
   threshold: 0.7
